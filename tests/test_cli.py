@@ -148,3 +148,51 @@ def test_cli_item_find(tmp_path: Path):
     assert res_not_found.exit_code == 1
     assert "Nie znaleziono work itemu o kluczu" in res_not_found.output
 
+
+def test_cli_tracker_commands(tmp_path: Path):
+    twerk_dir = tmp_path / "twerked"
+
+    # Add tracker
+    res_add = runner.invoke(
+        app,
+        [
+            "tracker",
+            "add",
+            "atlfin",
+            "--type",
+            "youtrack",
+            "--url",
+            "https://atlfin.youtrack.cloud",
+            "--project",
+            "KGD",
+            "--dir",
+            str(twerk_dir),
+        ],
+    )
+    assert res_add.exit_code == 0
+    assert "Skonfigurowano tracker atlfin" in res_add.output
+
+    # List trackers
+    res_list = runner.invoke(app, ["tracker", "list", "--dir", str(twerk_dir)])
+    assert res_list.exit_code == 0
+    assert "atlfin" in res_list.output
+    assert "https://atlfin" in res_list.output
+
+    # List trackers JSON
+    res_list_json = runner.invoke(app, ["tracker", "list", "--json", "--dir", str(twerk_dir)])
+    assert res_list_json.exit_code == 0
+    assert "https://atlfin.youtrack.cloud" in res_list_json.output
+
+    # Show tracker
+    res_show = runner.invoke(app, ["tracker", "show", "atlfin", "--dir", str(twerk_dir)])
+    assert res_show.exit_code == 0
+    assert "atlfin" in res_show.output
+    assert "https://atlfin.youtrack.cloud" in res_show.output
+    assert "KGD" in res_show.output
+
+    # Remove tracker
+    res_rm = runner.invoke(app, ["tracker", "remove", "atlfin", "--dir", str(twerk_dir)])
+    assert res_rm.exit_code == 0
+    assert "Usunięto tracker atlfin" in res_rm.output
+
+

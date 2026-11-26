@@ -60,3 +60,20 @@ def extract_issue_info(data: Dict[str, Any]) -> Dict[str, Optional[str]]:
         "type": issue_type,
         "state": state,
     }
+
+
+def find_instance_url(name: str) -> Optional[str]:
+    if not is_youtrack_available():
+        return None
+    try:
+        res = subprocess.run(["youtrack", "instance", "list"], capture_output=True, text=True, check=True)
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if parts and parts[0] in ("✓", "*"):
+                parts = parts[1:]
+            if len(parts) >= 2 and parts[0].lower() == name.lower():
+                return parts[1]
+    except Exception:
+        pass
+    return None
+

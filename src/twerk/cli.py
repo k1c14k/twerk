@@ -10,9 +10,9 @@ from rich.panel import Panel
 from rich.table import Table
 
 from twerk.guide import SKILL_GUIDE_TEXT
-from twerk.models import WorkItemDetail, utc_now_iso
+from twerk.models import TrackerConfig, WorkItemDetail, utc_now_iso
 from twerk.storage import Storage
-from twerk.youtrack import extract_issue_info, fetch_issue_data
+from twerk.youtrack import extract_issue_info, fetch_issue_data, find_instance_url
 
 app = typer.Typer(
     name="twerk",
@@ -21,7 +21,12 @@ app = typer.Typer(
 )
 item_app = typer.Typer(
     name="item",
-    help="Manage work items (add, transition, list, show).",
+    help="Manage work items (add, transition, list, show, find).",
+    no_args_is_help=True,
+)
+tracker_app = typer.Typer(
+    name="tracker",
+    help="Configure and manage issue trackers (add, list, show, remove).",
     no_args_is_help=True,
 )
 skill_app = typer.Typer(
@@ -31,6 +36,7 @@ skill_app = typer.Typer(
 )
 
 app.add_typer(item_app, name="item")
+app.add_typer(tracker_app, name="tracker")
 app.add_typer(skill_app, name="skill")
 
 console = Console()
@@ -40,6 +46,51 @@ err_console = Console(stderr=True)
 def _get_storage(twerk_dir: Optional[Path]) -> Storage:
     return Storage(root_dir=twerk_dir)
 
+
+def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -> None:
+    if as_json:
+        console.print_json(data=item.model_dump(mode="json"))
+        return
+
+    info = f"""[bold]Slug:[/bold] {item.slug}
+[bold]Title:[/bold] {item.title}
+[bold]State:[/bold] [yellow]{item.state}[/yellow]
+[bold]Type:[/bold] {item.type or '-'}
+[bold]Key:[/bold] {item.key or '-'} (Tracker: {item.tracker or '-'})
+[bold]Created:[/bold] {item.created_at}
+[bold]Updated:[/bold] {item.updated_at}
+"""
+    console.print(Panel(info, title=f"Work Item: {item.slug}", expand=False))
+
+    if item.artifacts:
+        console.print("\n[bold]Artifacts / Logs:[/bold]")
+        for art in item.artifacts:
+            art_file = storage.item_dir_path(item.slug) / art
+            console.print(f"  • {art} ([dim]{art_file}[/dim])")
+
+    if item.transitions:
+        console.print("\n[bold]Transition History:[/bold]")
+        trans_table = Table(show_header=True, header_style="bold")
+        trans_table.add_column("From State", style="dim")
+        trans_table.add_column("To State", style="yellow")
+        trans_table.add_column("Timestamp", style="dim")
+        trans_table.add_column("Artifact", style="cyan")
+        trans_table.add_column("Notes")
+
+        for tr in item.transitions:
+            trans_table.add_row(
+                tr.from_state or "(start)",
+                tr.to_state,
+                tr.timestamp[:19] if tr.timestamp else "-",
+                tr.artifact or "-",
+                tr.notes or "-",
+            )
+        console.print(trans_table)
+
+
+# ==========================================
+# ITEM COMMANDS
+# ==========================================
 
 @item_app.command("add")
 def item_add(
@@ -71,6 +122,9 @@ def item_add(
         raise typer.Exit(code=1)
 
     title_text = " ".join(description).strip() if description else ""
+
+    # Check tracker config if registered
+    tracker_config = storage.get_tracker(tracker) if tracker else None
 
     # If title or details missing, attempt enrichment from tracker (e.g. YouTrack)
     if key and (not title_text or not type_):
@@ -186,47 +240,6 @@ def item_list(
     console.print(table)
 
 
-def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -> None:
-    if as_json:
-        console.print_json(data=item.model_dump(mode="json"))
-        return
-
-    info = f"""[bold]Slug:[/bold] {item.slug}
-[bold]Title:[/bold] {item.title}
-[bold]State:[/bold] [yellow]{item.state}[/yellow]
-[bold]Type:[/bold] {item.type or '-'}
-[bold]Key:[/bold] {item.key or '-'} (Tracker: {item.tracker or '-'})
-[bold]Created:[/bold] {item.created_at}
-[bold]Updated:[/bold] {item.updated_at}
-"""
-    console.print(Panel(info, title=f"Work Item: {item.slug}", expand=False))
-
-    if item.artifacts:
-        console.print("\n[bold]Artifacts / Logs:[/bold]")
-        for art in item.artifacts:
-            art_file = storage.item_dir_path(item.slug) / art
-            console.print(f"  • {art} ([dim]{art_file}[/dim])")
-
-    if item.transitions:
-        console.print("\n[bold]Transition History:[/bold]")
-        trans_table = Table(show_header=True, header_style="bold")
-        trans_table.add_column("From State", style="dim")
-        trans_table.add_column("To State", style="yellow")
-        trans_table.add_column("Timestamp", style="dim")
-        trans_table.add_column("Artifact", style="cyan")
-        trans_table.add_column("Notes")
-
-        for tr in item.transitions:
-            trans_table.add_row(
-                tr.from_state or "(start)",
-                tr.to_state,
-                tr.timestamp[:19] if tr.timestamp else "-",
-                tr.artifact or "-",
-                tr.notes or "-",
-            )
-        console.print(trans_table)
-
-
 @item_app.command("show")
 def item_show(
     slug: str = typer.Argument(..., help="Slug of the work item to view"),
@@ -285,6 +298,154 @@ def item_find(
     _render_item_detail(item, storage, as_json)
 
 
+# ==========================================
+# TRACKER COMMANDS
+# ==========================================
+
+@tracker_app.command("add")
+def tracker_add(
+    name: str = typer.Argument(..., help="Tracker profile identifier (e.g. atlfin)"),
+    type_: str = typer.Option(
+        "youtrack", "--type", help="Tracker type (youtrack, jira, github, generic)"
+    ),
+    url: Optional[str] = typer.Option(
+        None, "--url", "-u", help="Base URL of the tracker instance"
+    ),
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Default project key (e.g. KGD)"
+    ),
+    token: Optional[str] = typer.Option(
+        None, "--token", help="API token / access token"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Configure a new issue tracker."""
+    storage = _get_storage(twerk_dir)
+    resolved_url = url
+    if not resolved_url and type_.lower() == "youtrack":
+        resolved_url = find_instance_url(name)
+
+    tracker = TrackerConfig(
+        name=name,
+        type=type_.lower(),
+        url=resolved_url,
+        project=project,
+        token=token,
+        created_at=utc_now_iso(),
+        updated_at=utc_now_iso(),
+    )
+    storage.save_tracker(tracker)
+
+    console.print(
+        f"[green]✓[/green] Skonfigurowano tracker [bold cyan]{name}[/bold cyan] (typ: [yellow]{type_}[/yellow])"
+    )
+    if resolved_url:
+        console.print(f"  URL: {resolved_url}")
+    if project:
+        console.print(f"  Domyślny projekt: {project}")
+    console.print(f"  Zapisano do: [dim]{storage.trackers_path}[/dim]")
+
+
+@tracker_app.command("list")
+def tracker_list(
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """List all configured trackers."""
+    storage = _get_storage(twerk_dir)
+    trackers_data = storage.load_trackers()
+
+    if as_json:
+        console.print_json(data=trackers_data.model_dump(mode="json"))
+        return
+
+    if not trackers_data.trackers:
+        console.print(f"[yellow]Brak skonfigurowanych trackerów w {storage.root}.[/yellow]")
+        return
+
+    table = Table(
+        title=f"Skonfigurowane trackery ({storage.root})",
+        show_header=True,
+        header_style="bold magenta",
+    )
+    table.add_column("Nazwa", style="cyan", no_wrap=True)
+    table.add_column("Typ", style="yellow")
+    table.add_column("URL", style="blue")
+    table.add_column("Domyślny projekt", style="green")
+    table.add_column("Aktualizacja", style="dim")
+
+    for t in trackers_data.trackers:
+        table.add_row(
+            t.name,
+            t.type,
+            t.url or "-",
+            t.project or "-",
+            t.updated_at[:19] if t.updated_at else "-",
+        )
+
+    console.print(table)
+
+
+@tracker_app.command("show")
+def tracker_show(
+    name: str = typer.Argument(..., help="Tracker profile identifier"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Show details of a configured tracker."""
+    storage = _get_storage(twerk_dir)
+    tracker = storage.get_tracker(name)
+
+    if not tracker:
+        err_console.print(
+            f"[red]Błąd:[/red] Tracker '[bold]{name}[/bold]' nie został znaleziony w {storage.root}."
+        )
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=tracker.model_dump(mode="json"))
+        return
+
+    info = f"""[bold]Nazwa:[/bold] {tracker.name}
+[bold]Typ:[/bold] {tracker.type}
+[bold]URL:[/bold] {tracker.url or '-'}
+[bold]Domyślny projekt:[/bold] {tracker.project or '-'}
+[bold]Token skonfigurowany:[/bold] {'Tak' if tracker.token else 'Nie'}
+[bold]Utworzono:[/bold] {tracker.created_at}
+[bold]Zaktualizowano:[/bold] {tracker.updated_at}
+"""
+    console.print(Panel(info, title=f"Tracker: {tracker.name}", expand=False))
+
+
+@tracker_app.command("remove")
+def tracker_remove(
+    name: str = typer.Argument(..., help="Tracker profile identifier to remove"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Remove a configured tracker."""
+    storage = _get_storage(twerk_dir)
+    if storage.remove_tracker(name):
+        console.print(
+            f"[green]✓[/green] Usunięto tracker [bold cyan]{name}[/bold cyan] z {storage.root}."
+        )
+    else:
+        err_console.print(
+            f"[red]Błąd:[/red] Tracker '[bold]{name}[/bold]' nie istnieje w {storage.root}."
+        )
+        raise typer.Exit(code=1)
+
+
+# ==========================================
+# SKILL COMMANDS
+# ==========================================
 
 @skill_app.callback(invoke_without_command=True)
 def skill_main(ctx: typer.Context) -> None:

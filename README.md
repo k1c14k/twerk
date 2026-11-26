@@ -44,12 +44,28 @@ twerk item list
 twerk item list --json
 ```
 
-### 4. Viewing work item details
+### 4. Finding & Viewing work item details
 ```bash
+# View by slug:
 twerk item show create-user-setup-bug
+
+# Find by issue key & tracker:
+twerk item find --tracker atlfin --key KGD-12
 ```
 
-### 5. AI Agent Guide
+### 5. Configuring Trackers
+```bash
+# Add / configure tracker:
+twerk tracker add atlfin --type youtrack --project KGD
+
+# List configured trackers:
+twerk tracker list
+
+# Show tracker details:
+twerk tracker show atlfin
+```
+
+### 6. AI Agent Guide
 ```bash
 twerk skill
 ```

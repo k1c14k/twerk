@@ -73,6 +73,14 @@ twerk item transition <slug> <new_state> [path_to_log_file] [--notes "Optional n
   ```
   Returns the same detailed view as `twerk item show` if found, or an error if not found.
 
+### 4. Configuring Trackers (`twerk tracker add`)
+Configure issue tracker profiles (e.g. YouTrack, Jira):
+```bash
+twerk tracker add atlfin --type youtrack --project KGD
+```
+- Available tracker commands: `twerk tracker add`, `twerk tracker list`, `twerk tracker show <name>`, `twerk tracker remove <name>`.
+- Configured trackers are stored in `./twerked/trackers.yaml`.
+
 ---
 
 ## CLI Options Summary

@@ -56,3 +56,18 @@ class WorkItemDetail(BaseModel):
 
 class IndexData(BaseModel):
     items: List[WorkItemSummary] = Field(default_factory=list)
+
+
+class TrackerConfig(BaseModel):
+    name: str
+    type: str = "youtrack"
+    url: Optional[str] = None
+    project: Optional[str] = None
+    token: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class TrackersData(BaseModel):
+    trackers: List[TrackerConfig] = Field(default_factory=list)
+

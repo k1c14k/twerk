@@ -8,6 +8,8 @@ import yaml
 
 from twerk.models import (
     IndexData,
+    TrackerConfig,
+    TrackersData,
     TransitionRecord,
     WorkItemDetail,
     WorkItemSummary,
@@ -36,12 +38,17 @@ class Storage:
     def index_path(self) -> Path:
         return self.root / "items.yaml"
 
+    @property
+    def trackers_path(self) -> Path:
+        return self.root / "trackers.yaml"
+
     def item_yaml_path(self, slug: str) -> Path:
         return self.root / f"{slug}.yaml"
 
     def item_dir_path(self, slug: str) -> Path:
         return self.root / slug
 
+    # Index operations
     def load_index(self) -> IndexData:
         if not self.index_path.exists():
             return IndexData(items=[])
@@ -55,6 +62,7 @@ class Storage:
         with open(self.index_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
 
+    # Item operations
     def item_exists(self, slug: str) -> bool:
         return self.item_yaml_path(slug).exists()
 
@@ -155,3 +163,47 @@ class Storage:
 
         return None
 
+    # Tracker operations
+    def load_trackers(self) -> TrackersData:
+        if not self.trackers_path.exists():
+            return TrackersData(trackers=[])
+        with open(self.trackers_path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return TrackersData.model_validate(raw)
+
+    def save_trackers(self, data: TrackersData) -> None:
+        self.ensure_root()
+        d = data.model_dump(mode="json")
+        with open(self.trackers_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(d, f, sort_keys=False, allow_unicode=True)
+
+    def get_tracker(self, name: str) -> Optional[TrackerConfig]:
+        trackers = self.load_trackers()
+        for t in trackers.trackers:
+            if t.name.lower() == name.lower():
+                return t
+        return None
+
+    def save_tracker(self, tracker: TrackerConfig) -> None:
+        data = self.load_trackers()
+        updated = []
+        found = False
+        for existing in data.trackers:
+            if existing.name.lower() == tracker.name.lower():
+                updated.append(tracker)
+                found = True
+            else:
+                updated.append(existing)
+        if not found:
+            updated.append(tracker)
+        data.trackers = updated
+        self.save_trackers(data)
+
+    def remove_tracker(self, name: str) -> bool:
+        data = self.load_trackers()
+        original_len = len(data.trackers)
+        data.trackers = [t for t in data.trackers if t.name.lower() != name.lower()]
+        if len(data.trackers) < original_len:
+            self.save_trackers(data)
+            return True
+        return False

@@ -99,3 +99,26 @@ def test_storage_find_by_key(tmp_path: Path):
     # Wrong tracker
     assert storage.find_item_by_key("KGD-12", "other_tracker") is None
 
+
+def test_storage_tracker_crud(tmp_path: Path):
+    from twerk.models import TrackerConfig
+    storage = Storage(root_dir=tmp_path / "twerked")
+
+    # Initial empty
+    assert len(storage.load_trackers().trackers) == 0
+
+    cfg = TrackerConfig(name="atlfin", type="youtrack", url="https://atlfin.youtrack.cloud", project="KGD")
+    storage.save_tracker(cfg)
+
+    loaded = storage.get_tracker("atlfin")
+    assert loaded is not None
+    assert loaded.name == "atlfin"
+    assert loaded.url == "https://atlfin.youtrack.cloud"
+    assert loaded.project == "KGD"
+
+    # Remove tracker
+    assert storage.remove_tracker("atlfin") is True
+    assert storage.get_tracker("atlfin") is None
+    assert storage.remove_tracker("atlfin") is False
+
+
