@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import List, Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from twerk.guide import SKILL_GUIDE_TEXT
+from twerk.models import WorkItemDetail, utc_now_iso
+from twerk.storage import Storage
+from twerk.youtrack import extract_issue_info, fetch_issue_data
+
+app = typer.Typer(
+    name="twerk",
+    help="Work item & task tracking CLI for developer and AI agent workflows.",
+    no_args_is_help=True,
+)
+item_app = typer.Typer(
+    name="item",
+    help="Manage work items (add, transition, list, show).",
+    no_args_is_help=True,
+)
+skill_app = typer.Typer(
+    name="skill",
+    help="Print or install AI agent skill documentation.",
+    no_args_is_help=False,
+)
+
+app.add_typer(item_app, name="item")
+app.add_typer(skill_app, name="skill")
+
+console = Console()
+err_console = Console(stderr=True)
+
+
+def _get_storage(twerk_dir: Optional[Path]) -> Storage:
+    return Storage(root_dir=twerk_dir)
+
+
+@item_app.command("add")
+def item_add(
+    slug: str = typer.Argument(..., help="Unique slug for the work item"),
+    description: Optional[List[str]] = typer.Argument(
+        None, help="Description/title of the work item"
+    ),
+    tracker: Optional[str] = typer.Option(
+        None, "--tracker", "-t", help="Tracker name/profile (e.g. atlfin)"
+    ),
+    key: Optional[str] = typer.Option(
+        None, "--key", "-k", help="Issue key in tracker (e.g. KGD-12)"
+    ),
+    type_: Optional[str] = typer.Option(
+        None, "--type", help="Work item type (e.g. bug, feature, task)"
+    ),
+    state: str = typer.Option(
+        "created", "--state", "-s", help="Initial state of the work item"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Register a new work item."""
+    storage = _get_storage(twerk_dir)
+
+    if storage.item_exists(slug):
+        err_console.print(f"[red]Error:[/red] Work item with slug '[bold]{slug}[/bold]' already exists.")
+        raise typer.Exit(code=1)
+
+    title_text = " ".join(description).strip() if description else ""
+
+    # If title or details missing, attempt enrichment from tracker (e.g. YouTrack)
+    if key and (not title_text or not type_):
+        issue_data = fetch_issue_data(key=key, tracker=tracker)
+        if issue_data:
+            info = extract_issue_info(issue_data)
+            if not title_text and info.get("summary"):
+                title_text = info["summary"]
+            if not type_ and info.get("type"):
+                type_ = info["type"]
+
+    if not title_text:
+        title_text = slug
+
+    item = WorkItemDetail(
+        slug=slug,
+        title=title_text,
+        tracker=tracker,
+        key=key,
+        type=type_,
+        state=state,
+        created_at=utc_now_iso(),
+        updated_at=utc_now_iso(),
+        transitions=[],
+        artifacts=[],
+    )
+
+    storage.save_item(item)
+    console.print(f"[green]✓[/green] Added work item [bold cyan]{slug}[/bold cyan] (state: [yellow]{state}[/yellow])")
+    console.print(f"  Title: {title_text}")
+    if key:
+        console.print(f"  Key: {key} ({tracker or 'default'})")
+    console.print(f"  Saved to: [dim]{storage.item_yaml_path(slug)}[/dim]")
+
+
+@item_app.command("transition")
+def item_transition(
+    slug: str = typer.Argument(..., help="Slug of the work item to transition"),
+    state: str = typer.Argument(..., help="New target state (e.g. confirmed, fixed, verified)"),
+    artifact: Optional[Path] = typer.Argument(
+        None, help="Path to artifact or log file to attach (e.g. confirmation_log.md)"
+    ),
+    notes: Optional[str] = typer.Option(
+        None, "--notes", "-n", help="Optional transition notes"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Transition a work item to a new state, optionally archiving an artifact/log."""
+    storage = _get_storage(twerk_dir)
+
+    if not storage.item_exists(slug):
+        err_console.print(f"[red]Error:[/red] Work item '[bold]{slug}[/bold]' not found in {storage.root}.")
+        raise typer.Exit(code=1)
+
+    try:
+        updated_item = storage.transition_item(
+            slug=slug,
+            to_state=state,
+            artifact_path=artifact,
+            notes=notes,
+        )
+    except FileNotFoundError as e:
+        err_console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[green]✓[/green] Transitioned [bold cyan]{slug}[/bold cyan] to [bold yellow]{state}[/bold yellow]")
+    if artifact:
+        saved_artifact = storage.item_dir_path(slug) / Path(artifact).name
+        console.print(f"  Archived artifact: [dim]{saved_artifact}[/dim]")
+
+
+@item_app.command("list")
+def item_list(
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON"
+    ),
+) -> None:
+    """List all registered work items."""
+    storage = _get_storage(twerk_dir)
+    index = storage.load_index()
+
+    if as_json:
+        console.print_json(data=index.model_dump(mode="json"))
+        return
+
+    if not index.items:
+        console.print(f"[yellow]No work items found in {storage.root}.[/yellow]")
+        return
+
+    table = Table(title=f"Work Items ({storage.root})", show_header=True, header_style="bold magenta")
+    table.add_column("Slug", style="cyan", no_wrap=True)
+    table.add_column("State", style="yellow")
+    table.add_column("Type", style="green")
+    table.add_column("Key", style="blue")
+    table.add_column("Title")
+    table.add_column("Updated", style="dim")
+
+    for it in index.items:
+        table.add_row(
+            it.slug,
+            it.state,
+            it.type or "-",
+            f"{it.key} ({it.tracker})" if it.key and it.tracker else (it.key or "-"),
+            it.title,
+            it.updated_at[:19] if it.updated_at else "-",
+        )
+
+    console.print(table)
+
+
+@item_app.command("show")
+def item_show(
+    slug: str = typer.Argument(..., help="Slug of the work item to view"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON"
+    ),
+) -> None:
+    """Show details of a specific work item."""
+    storage = _get_storage(twerk_dir)
+    item = storage.load_item(slug)
+
+    if not item:
+        err_console.print(f"[red]Error:[/red] Work item '[bold]{slug}[/bold]' not found in {storage.root}.")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=item.model_dump(mode="json"))
+        return
+
+    info = f"""[bold]Slug:[/bold] {item.slug}
+[bold]Title:[/bold] {item.title}
+[bold]State:[/bold] [yellow]{item.state}[/yellow]
+[bold]Type:[/bold] {item.type or '-'}
+[bold]Key:[/bold] {item.key or '-'} (Tracker: {item.tracker or '-'})
+[bold]Created:[/bold] {item.created_at}
+[bold]Updated:[/bold] {item.updated_at}
+"""
+    console.print(Panel(info, title=f"Work Item: {slug}", expand=False))
+
+    if item.artifacts:
+        console.print("\n[bold]Artifacts / Logs:[/bold]")
+        for art in item.artifacts:
+            art_file = storage.item_dir_path(slug) / art
+            console.print(f"  • {art} ([dim]{art_file}[/dim])")
+
+    if item.transitions:
+        console.print("\n[bold]Transition History:[/bold]")
+        trans_table = Table(show_header=True, header_style="bold")
+        trans_table.add_column("From State", style="dim")
+        trans_table.add_column("To State", style="yellow")
+        trans_table.add_column("Timestamp", style="dim")
+        trans_table.add_column("Artifact", style="cyan")
+        trans_table.add_column("Notes")
+
+        for tr in item.transitions:
+            trans_table.add_row(
+                tr.from_state or "(start)",
+                tr.to_state,
+                tr.timestamp[:19] if tr.timestamp else "-",
+                tr.artifact or "-",
+                tr.notes or "-",
+            )
+        console.print(trans_table)
+
+
+@skill_app.callback(invoke_without_command=True)
+def skill_main(ctx: typer.Context) -> None:
+    """Print the skill guide for AI coding agents."""
+    if ctx.invoked_subcommand is None:
+        console.print(SKILL_GUIDE_TEXT)
+
+
+@skill_app.command("guide")
+def skill_guide() -> None:
+    """Print the skill guide markdown for AI agents."""
+    console.print(SKILL_GUIDE_TEXT)
+
+
+@skill_app.command("install")
+def skill_install(
+    destination: Optional[Path] = typer.Option(
+        None,
+        "--destination",
+        "-d",
+        help="Custom destination directory for SKILL.md",
+    ),
+) -> None:
+    """Install the twerk skill documentation locally into .gemini or .agent skills folder."""
+    if destination is None:
+        destination = Path(".gemini/skills/twerk")
+    dest_path = destination.resolve()
+    dest_path.mkdir(parents=True, exist_ok=True)
+    skill_file = dest_path / "SKILL.md"
+    skill_content = f"""---
+name: twerk
+description: Manage local task items, state transitions and verification logs with twerk CLI
+---
+
+{SKILL_GUIDE_TEXT}
+"""
+    skill_file.write_text(skill_content, encoding="utf-8")
+    console.print(f"[green]✓[/green] Installed twerk skill to [dim]{skill_file}[/dim]")
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
