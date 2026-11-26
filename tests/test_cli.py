@@ -88,3 +88,63 @@ def test_cli_skill_guide():
     assert result.exit_code == 0
     assert "Twerk - Work Item & Task Management CLI" in result.output
     assert "twerk item add" in result.output
+
+
+def test_cli_item_find(tmp_path: Path):
+    twerk_dir = tmp_path / "twerked"
+    runner.invoke(
+        app,
+        [
+            "item",
+            "add",
+            "create-user-setup-bug",
+            "--tracker",
+            "atlfin",
+            "--key",
+            "KGD-12",
+            "--type",
+            "bug",
+            "--state",
+            "created",
+            "--dir",
+            str(twerk_dir),
+            "Problem z rejestracją",
+        ],
+    )
+
+    # Success: find by tracker and key
+    res_found = runner.invoke(
+        app,
+        [
+            "item",
+            "find",
+            "--tracker",
+            "atlfin",
+            "--key",
+            "KGD-12",
+            "--dir",
+            str(twerk_dir),
+        ],
+    )
+    assert res_found.exit_code == 0
+    assert "create-user-setup-bug" in res_found.output
+    assert "Problem z rejestracją" in res_found.output
+    assert "KGD-12" in res_found.output
+
+    # Failure: non-existent key
+    res_not_found = runner.invoke(
+        app,
+        [
+            "item",
+            "find",
+            "--tracker",
+            "atlfin",
+            "--key",
+            "KGD-999",
+            "--dir",
+            str(twerk_dir),
+        ],
+    )
+    assert res_not_found.exit_code == 1
+    assert "Nie znaleziono work itemu o kluczu" in res_not_found.output
+

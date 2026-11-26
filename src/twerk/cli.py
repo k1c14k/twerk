@@ -186,24 +186,7 @@ def item_list(
     console.print(table)
 
 
-@item_app.command("show")
-def item_show(
-    slug: str = typer.Argument(..., help="Slug of the work item to view"),
-    twerk_dir: Optional[Path] = typer.Option(
-        None, "--dir", "-d", help="Custom twerked directory path"
-    ),
-    as_json: bool = typer.Option(
-        False, "--json", help="Output as JSON"
-    ),
-) -> None:
-    """Show details of a specific work item."""
-    storage = _get_storage(twerk_dir)
-    item = storage.load_item(slug)
-
-    if not item:
-        err_console.print(f"[red]Error:[/red] Work item '[bold]{slug}[/bold]' not found in {storage.root}.")
-        raise typer.Exit(code=1)
-
+def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -> None:
     if as_json:
         console.print_json(data=item.model_dump(mode="json"))
         return
@@ -216,12 +199,12 @@ def item_show(
 [bold]Created:[/bold] {item.created_at}
 [bold]Updated:[/bold] {item.updated_at}
 """
-    console.print(Panel(info, title=f"Work Item: {slug}", expand=False))
+    console.print(Panel(info, title=f"Work Item: {item.slug}", expand=False))
 
     if item.artifacts:
         console.print("\n[bold]Artifacts / Logs:[/bold]")
         for art in item.artifacts:
-            art_file = storage.item_dir_path(slug) / art
+            art_file = storage.item_dir_path(item.slug) / art
             console.print(f"  • {art} ([dim]{art_file}[/dim])")
 
     if item.transitions:
@@ -242,6 +225,65 @@ def item_show(
                 tr.notes or "-",
             )
         console.print(trans_table)
+
+
+@item_app.command("show")
+def item_show(
+    slug: str = typer.Argument(..., help="Slug of the work item to view"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON"
+    ),
+) -> None:
+    """Show details of a specific work item."""
+    storage = _get_storage(twerk_dir)
+    item = storage.load_item(slug)
+
+    if not item:
+        err_console.print(f"[red]Error:[/red] Work item '[bold]{slug}[/bold]' not found in {storage.root}.")
+        raise typer.Exit(code=1)
+
+    _render_item_detail(item, storage, as_json)
+
+
+@item_app.command("find")
+def item_find(
+    key: Optional[str] = typer.Option(
+        None, "--key", "-k", help="Issue key in tracker (e.g. KGD-12)"
+    ),
+    tracker: Optional[str] = typer.Option(
+        None, "--tracker", "-t", help="Tracker name/profile (e.g. atlfin)"
+    ),
+    key_arg: Optional[str] = typer.Argument(
+        None, help="Issue key (if not provided via --key)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(
+        False, "--json", help="Output as JSON"
+    ),
+) -> None:
+    """Find a work item by key (and optionally tracker) and show its details."""
+    search_key = key or key_arg
+    if not search_key:
+        err_console.print("[red]Błąd:[/red] Wymagany klucz zadania (podaj --key / -k).")
+        raise typer.Exit(code=1)
+
+    storage = _get_storage(twerk_dir)
+    item = storage.find_item_by_key(key=search_key, tracker=tracker)
+
+    if not item:
+        tracker_info = f" i trackerze '[bold]{tracker}[/bold]'" if tracker else ""
+        err_console.print(
+            f"[red]Błąd:[/red] Nie znaleziono work itemu o kluczu '[bold]{search_key}[/bold]'{tracker_info} w {storage.root}."
+        )
+        raise typer.Exit(code=1)
+
+    _render_item_detail(item, storage, as_json)
+
 
 
 @skill_app.callback(invoke_without_command=True)

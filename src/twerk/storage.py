@@ -138,3 +138,20 @@ class Storage:
 
         self.save_item(item)
         return item
+
+    def find_item_by_key(
+        self, key: str, tracker: Optional[str] = None
+    ) -> Optional[WorkItemDetail]:
+        index = self.load_index()
+        key_norm = key.strip().lower()
+        tracker_norm = tracker.strip().lower() if tracker else None
+
+        for summary in index.items:
+            if summary.key and summary.key.strip().lower() == key_norm:
+                if tracker_norm is None:
+                    return self.load_item(summary.slug)
+                if summary.tracker and summary.tracker.strip().lower() == tracker_norm:
+                    return self.load_item(summary.slug)
+
+        return None
+

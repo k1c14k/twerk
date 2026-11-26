@@ -58,7 +58,7 @@ twerk item transition <slug> <new_state> [path_to_log_file] [--notes "Optional n
      twerk item transition create-user-setup-bug fixed ./path/to/testing_log.md
      ```
 
-### 3. Reviewing Status (`twerk item list` & `twerk item show`)
+### 3. Reviewing Status (`twerk item list`, `twerk item show` & `twerk item find`)
 - To list all tracked work items and their current states:
   ```bash
   twerk item list
@@ -67,6 +67,11 @@ twerk item transition <slug> <new_state> [path_to_log_file] [--notes "Optional n
   ```bash
   twerk item show <slug>
   ```
+- To look up a work item by its issue key and tracker:
+  ```bash
+  twerk item find --tracker atlfin --key KGD-12
+  ```
+  Returns the same detailed view as `twerk item show` if found, or an error if not found.
 
 ---
 

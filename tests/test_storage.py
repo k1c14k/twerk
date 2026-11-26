@@ -68,3 +68,34 @@ def test_storage_transition_with_artifact(tmp_path: Path):
     # Check updated index
     index = storage.load_index()
     assert index.items[0].state == "confirmed"
+
+
+def test_storage_find_by_key(tmp_path: Path):
+    storage = Storage(root_dir=tmp_path / "twerked")
+    item = WorkItemDetail(
+        slug="kgd-task",
+        title="KGD Task",
+        tracker="atlfin",
+        key="KGD-12",
+        type="bug",
+        state="created",
+    )
+    storage.save_item(item)
+
+    # Find matching key and tracker
+    found = storage.find_item_by_key("KGD-12", "atlfin")
+    assert found is not None
+    assert found.slug == "kgd-task"
+
+    # Case insensitive
+    assert storage.find_item_by_key("kgd-12", "ATLFIN") is not None
+
+    # Key only
+    assert storage.find_item_by_key("KGD-12") is not None
+
+    # Non-existent key
+    assert storage.find_item_by_key("KGD-999") is None
+
+    # Wrong tracker
+    assert storage.find_item_by_key("KGD-12", "other_tracker") is None
+
