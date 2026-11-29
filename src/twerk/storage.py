@@ -313,29 +313,38 @@ class Storage:
     def flow_yaml_path(self, flow_id: str) -> Path:
         return self.flows_dir_path / f"{flow_id}.yaml"
 
+    def _load_flow_catalog_from_file(self, path: Path) -> FlowCatalog:
+        catalog = FlowCatalog()
+        if not path.exists():
+            return catalog
+        with open(path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        raw_flows = raw.get("flows", {})
+        for name, f_data in raw_flows.items():
+            if isinstance(f_data, dict):
+                f_data["name"] = name
+                if "logicalStatus" in f_data and "logical_status" not in f_data:
+                    f_data["logical_status"] = f_data.pop("logicalStatus")
+                catalog.flows[name] = FlowDefinition.model_validate(f_data)
+        raw_tasks = raw.get("tasks", {})
+        for name, t_data in raw_tasks.items():
+            if isinstance(t_data, dict):
+                t_data["name"] = name
+                catalog.tasks[name] = TaskDefinition.model_validate(t_data)
+        return catalog
+
     def load_flow_catalog(self) -> FlowCatalog:
         if self.flowdefs_path.exists():
-            with open(self.flowdefs_path, "r", encoding="utf-8") as f:
-                raw = yaml.safe_load(f) or {}
-            catalog = FlowCatalog()
-            raw_flows = raw.get("flows", {})
-            for name, f_data in raw_flows.items():
-                if isinstance(f_data, dict):
-                    f_data["name"] = name
-                    catalog.flows[name] = FlowDefinition.model_validate(f_data)
-            raw_tasks = raw.get("tasks", {})
-            for name, t_data in raw_tasks.items():
-                if isinstance(t_data, dict):
-                    t_data["name"] = name
-                    catalog.tasks[name] = TaskDefinition.model_validate(t_data)
-            return catalog
+            return self._load_flow_catalog_from_file(self.flowdefs_path)
 
         # Check default locations like kgd/flowdef.yaml if in workspace
         candidate = Path("kgd/flowdef.yaml").resolve()
         if not candidate.exists():
             candidate = self.root.parent / "kgd" / "flowdef.yaml"
         if candidate.exists():
-            return self.register_flow_file(candidate)
+            cat = self._load_flow_catalog_from_file(candidate)
+            self.save_flow_catalog(cat)
+            return cat
 
         return FlowCatalog()
 
@@ -353,24 +362,14 @@ class Storage:
         if not src.exists():
             raise FileNotFoundError(f"Flow definition file not found: {src}")
 
-        with open(src, "r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
-
-        catalog = self.load_flow_catalog()
-        raw_flows = raw.get("flows", {})
-        for name, f_data in raw_flows.items():
-            if isinstance(f_data, dict):
-                f_data["name"] = name
-                # normalize logicalStatus key if present in camelCase
-                if "logicalStatus" in f_data and "logical_status" not in f_data:
-                    f_data["logical_status"] = f_data.pop("logicalStatus")
-                catalog.flows[name] = FlowDefinition.model_validate(f_data)
-
-        raw_tasks = raw.get("tasks", {})
-        for name, t_data in raw_tasks.items():
-            if isinstance(t_data, dict):
-                t_data["name"] = name
-                catalog.tasks[name] = TaskDefinition.model_validate(t_data)
+        catalog = (
+            self._load_flow_catalog_from_file(self.flowdefs_path)
+            if self.flowdefs_path.exists()
+            else FlowCatalog()
+        )
+        new_defs = self._load_flow_catalog_from_file(src)
+        catalog.flows.update(new_defs.flows)
+        catalog.tasks.update(new_defs.tasks)
 
         self.save_flow_catalog(catalog)
         return catalog
@@ -425,7 +424,18 @@ class Storage:
         index.flows = updated_flows
         self.save_flows_index(index)
 
-    def evaluate_and_update_flow_status(self, flow_id: str) -> FlowInstance:
+    def evaluate_and_update_flow_status(
+        self, flow_id: str, visited: Optional[set[str]] = None
+    ) -> FlowInstance:
+        if visited is None:
+            visited = set()
+        if flow_id in visited:
+            inst = self.load_flow_instance(flow_id)
+            if not inst:
+                raise KeyError(f"Flow instance '{flow_id}' not found.")
+            return inst
+        visited.add(flow_id)
+
         instance = self.load_flow_instance(flow_id)
         if not instance:
             raise KeyError(f"Flow instance '{flow_id}' not found.")
@@ -478,9 +488,9 @@ class Storage:
         self.save_flow_instance(instance)
 
         # If has parent flow, propagate status check upward
-        if instance.parent_flow_id:
+        if instance.parent_flow_id and instance.parent_flow_id not in visited:
             try:
-                self.evaluate_and_update_flow_status(instance.parent_flow_id)
+                self.evaluate_and_update_flow_status(instance.parent_flow_id, visited=visited)
             except Exception:
                 pass
 
@@ -491,5 +501,5 @@ class Storage:
         for summary in index.flows:
             inst = self.load_flow_instance(summary.id)
             if inst and any(t.slug == item_slug for t in inst.tasks):
-                self.evaluate_and_update_flow_status(inst.id)
+                self.evaluate_and_update_flow_status(inst.id, visited=set())
 
