@@ -1,16 +1,19 @@
 # twerk
 
-CLI tool for tracking work items, bug investigations, reproductions, and fixes with auditable log artifacts directly in developer workspaces.
+CLI tool for tracking work items, Kanban state machines, and hierarchical workflows (Flows) with auditable artifacts directly in developer workspaces.
 
 ## Features
-- **Local file-based tracking**: Default directory `./twerked` (or configurable via `--dir` / `TWERK_DIR`).
-- **Index & Work Item isolation**:
-  - `items.yaml`: Central catalog/index of all tasks.
-  - `{slug}.yaml`: Detailed task lifecycle with state transitions and references.
-  - `{slug}/`: Dedicated directory storing logs and artifacts (`confirmation_log.md`, `testing_log.md`, etc.).
-- **Built for AI Coding Agents**:
-  - Includes `twerk skill` to teach agents how to track, reproduce, transition, and document tasks.
-  - Integration with YouTrack CLI (`youtrack`) for issue metadata auto-enrichment.
+- **Separation of Task Kanban and Project Flow**:
+  - Tasks strictly follow Kanban states: `to_do`, `in_progress`, `done`, `blocked`.
+  - Terminal `done` state: use `twerk item iterate <slug>` for subsequent iterations rather than reopening completed tasks.
+  - Hierarchical Flows (`KGDFlow`, `KGDStoryFlow`) aggregating tasks and subflows with declarative rules for `logicalStatus`.
+- **Local file-based tracking**:
+  - `./twerked/items.yaml` & `./twerked/{slug}.yaml`: Work items and audit log history.
+  - `./twerked/flows.yaml` & `./twerked/flows/{flow_id}.yaml`: Flow instances and relations.
+  - `./twerked/flowdefs.yaml`: Registered flow definitions.
+  - `./twerked/trackers.yaml`: Configured issue trackers.
+- **YouTrack CLI Flow Synchronization**:
+  - `twerk flow sync <project> <key>` automatically builds stories, parent epics, and subtasks (code, tests, bugs).
 
 ## Installation
 
@@ -27,51 +30,46 @@ ln -sf $(pwd)/.venv/bin/twerk ~/.local/bin/twerk
 
 ## Usage Examples
 
-### 1. Registering a work item
+### 1. Work Items & Kanban Lifecycle
 ```bash
-twerk item add create-user-setup-bug --tracker atlfin --key KGD-12 --type bug --state created Użytkownik nie może się zarejestrować używając maila w domenie @hotmail.com
+# Register item:
+twerk item add auth-fix --tracker atlfin --key KGD-12 --type bug Problem z rejestracją
+
+# Start work:
+twerk item transition auth-fix in_progress /path/to/confirmation_log.md
+
+# Block item if waiting on dependency:
+twerk item transition auth-fix blocked --reason "Brak dostępu do API" --blocked-by infra-setup
+
+# Complete item:
+twerk item transition auth-fix done /path/to/testing_log.md
+
+# Create next iteration upon rejection:
+twerk item iterate auth-fix --notes "Poprawka po testach akceptacyjnych"
 ```
 
-### 2. Transitioning with an artifact
+### 2. Workflow Synchronization & Inspection
 ```bash
-twerk item transition create-user-setup-bug confirmed /path/to/confirmation_log.md
+# Synchronize story and tasks from YouTrack:
+twerk flow sync KGD KGD-15
+
+# List active flows and their logical statuses:
+twerk flow list
+
+# View flow details, props, Gherkin scenarios, and tasks:
+twerk flow show kgd-15
+
+# Re-evaluate logical statuses:
+twerk flow check kgd-15
 ```
 
-### 3. Listing work items
+### 3. Trackers & Flow Definitions
 ```bash
-twerk item list
-# or with JSON output:
-twerk item list --json
-```
-
-### 4. Finding & Viewing work item details
-```bash
-# View by slug:
-twerk item show create-user-setup-bug
-
-# Find by issue key & tracker:
-twerk item find --tracker atlfin --key KGD-12
-```
-
-### 5. Configuring Trackers
-```bash
-# Add / configure tracker:
+# Configure tracker:
 twerk tracker add atlfin --type youtrack --project KGD
 
-# List configured trackers:
-twerk tracker list
-
-# Show tracker details:
-twerk tracker show atlfin
-```
-
-### 6. AI Agent Guide
-```bash
-twerk skill
-```
-Or install local skill documentation:
-```bash
-twerk skill install
+# Register custom flow definitions:
+twerk flow register /path/to/flowdef.yaml
 ```
 
 ## Running Tests

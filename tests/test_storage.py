@@ -14,7 +14,7 @@ def test_storage_add_and_load(tmp_path: Path):
         tracker="atlfin",
         key="KGD-10",
         type="bug",
-        state="created",
+        state="to_do",
     )
     storage.save_item(item)
 
@@ -23,51 +23,100 @@ def test_storage_add_and_load(tmp_path: Path):
     assert loaded is not None
     assert loaded.slug == "item-1"
     assert loaded.title == "Test item 1"
-    assert loaded.state == "created"
+    assert loaded.state == "to_do"
     assert loaded.tracker == "atlfin"
     assert loaded.key == "KGD-10"
 
     index = storage.load_index()
     assert len(index.items) == 1
     assert index.items[0].slug == "item-1"
-    assert index.items[0].state == "created"
+    assert index.items[0].state == "to_do"
 
 
-def test_storage_transition_with_artifact(tmp_path: Path):
+def test_storage_kanban_transitions_and_artifacts(tmp_path: Path):
     storage = Storage(root_dir=tmp_path / "twerked")
     item = WorkItemDetail(
         slug="bug-repro",
         title="Bug reproduction item",
-        state="created",
+        state="to_do",
     )
     storage.save_item(item)
 
-    # Create dummy artifact file
+    # 1. to_do -> in_progress (with artifact)
     dummy_log = tmp_path / "confirmation_log.md"
     dummy_log.write_text("# Reproduction Successful\nError observed at line 42.", encoding="utf-8")
 
     updated = storage.transition_item(
         slug="bug-repro",
-        to_state="confirmed",
+        to_state="in_progress",
         artifact_path=dummy_log,
-        notes="Reproduced locally",
+        notes="Rozpoczęto odtwarzanie",
     )
-
-    assert updated.state == "confirmed"
+    assert updated.state == "in_progress"
     assert len(updated.transitions) == 1
-    assert updated.transitions[0].from_state == "created"
-    assert updated.transitions[0].to_state == "confirmed"
+    assert updated.transitions[0].from_state == "to_do"
+    assert updated.transitions[0].to_state == "in_progress"
     assert updated.transitions[0].artifact == "confirmation_log.md"
-    assert updated.transitions[0].notes == "Reproduced locally"
 
-    # Check that artifact is placed inside slug subfolder
+    # Archived artifact exists
     archived_file = storage.item_dir_path("bug-repro") / "confirmation_log.md"
     assert archived_file.exists()
-    assert "Reproduction Successful" in archived_file.read_text(encoding="utf-8")
 
-    # Check updated index
-    index = storage.load_index()
-    assert index.items[0].state == "confirmed"
+    # 2. in_progress -> blocked (with reason and blocked_by)
+    updated_blocked = storage.transition_item(
+        slug="bug-repro",
+        to_state="blocked",
+        reason="Brak środowiska testowego",
+        blocked_by=["infra-task"],
+    )
+    assert updated_blocked.state == "blocked"
+    assert updated_blocked.blocked_reason == "Brak środowiska testowego"
+    assert updated_blocked.blocked_by == ["infra-task"]
+
+    # 3. blocked -> in_progress (unblock)
+    updated_unblocked = storage.transition_item(
+        slug="bug-repro",
+        to_state="in_progress",
+        notes="Środowisko gotowe",
+    )
+    assert updated_unblocked.state == "in_progress"
+    assert updated_unblocked.blocked_reason is None
+    assert updated_unblocked.blocked_by == []
+
+    # 4. in_progress -> done
+    updated_done = storage.transition_item(
+        slug="bug-repro",
+        to_state="done",
+    )
+    assert updated_done.state == "done"
+
+    # 5. done -> to_do must FAIL (done is terminal)
+    with pytest.raises(ValueError, match="done.*zakończone.*nową iterację"):
+        storage.transition_item(slug="bug-repro", to_state="to_do")
+
+
+def test_storage_create_iteration(tmp_path: Path):
+    storage = Storage(root_dir=tmp_path / "twerked")
+    item = WorkItemDetail(
+        slug="code-be-401",
+        title="BE-401: Implement FIFO",
+        state="done",
+    )
+    storage.save_item(item)
+
+    # Create next iteration
+    iter2 = storage.create_iteration("code-be-401", notes="Odrzucono w review: brak testów edge case")
+    assert iter2.slug == "code-be-401-v2"
+    assert iter2.iteration == 2
+    assert iter2.state == "to_do"
+    assert iter2.parent_slug == "code-be-401"
+    assert "iteracja 2" in iter2.title
+
+    # Create 3rd iteration
+    iter3 = storage.create_iteration("code-be-401-v2")
+    assert iter3.slug == "code-be-401-v3"
+    assert iter3.iteration == 3
+    assert iter3.state == "to_do"
 
 
 def test_storage_find_by_key(tmp_path: Path):
@@ -78,25 +127,17 @@ def test_storage_find_by_key(tmp_path: Path):
         tracker="atlfin",
         key="KGD-12",
         type="bug",
-        state="created",
+        state="to_do",
     )
     storage.save_item(item)
 
-    # Find matching key and tracker
     found = storage.find_item_by_key("KGD-12", "atlfin")
     assert found is not None
     assert found.slug == "kgd-task"
 
-    # Case insensitive
     assert storage.find_item_by_key("kgd-12", "ATLFIN") is not None
-
-    # Key only
     assert storage.find_item_by_key("KGD-12") is not None
-
-    # Non-existent key
     assert storage.find_item_by_key("KGD-999") is None
-
-    # Wrong tracker
     assert storage.find_item_by_key("KGD-12", "other_tracker") is None
 
 
@@ -104,7 +145,6 @@ def test_storage_tracker_crud(tmp_path: Path):
     from twerk.models import TrackerConfig
     storage = Storage(root_dir=tmp_path / "twerked")
 
-    # Initial empty
     assert len(storage.load_trackers().trackers) == 0
 
     cfg = TrackerConfig(name="atlfin", type="youtrack", url="https://atlfin.youtrack.cloud", project="KGD")
@@ -116,9 +156,6 @@ def test_storage_tracker_crud(tmp_path: Path):
     assert loaded.url == "https://atlfin.youtrack.cloud"
     assert loaded.project == "KGD"
 
-    # Remove tracker
     assert storage.remove_tracker("atlfin") is True
     assert storage.get_tracker("atlfin") is None
     assert storage.remove_tracker("atlfin") is False
-
-

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 
 def is_youtrack_available() -> bool:
@@ -33,6 +33,27 @@ def fetch_issue_data(key: str, tracker: Optional[str] = None) -> Optional[Dict[s
             return json.loads(res_raw.stdout)
         except Exception:
             return None
+
+
+def fetch_issue_links(key: str, tracker: Optional[str] = None) -> List[Dict[str, Any]]:
+    if not is_youtrack_available():
+        return []
+
+    raw_path = (
+        f"/api/issues/{key}/links"
+        "?fields=direction,linkType(name,sourceToTarget,targetToSource),"
+        "issues(idReadable,summary,description,customFields(name,value(name)))"
+    )
+    cmd = ["youtrack", "raw", raw_path]
+    if tracker:
+        cmd.extend(["-s", tracker])
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        data = json.loads(res.stdout)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def extract_issue_info(data: Dict[str, Any]) -> Dict[str, Optional[str]]:
@@ -76,4 +97,3 @@ def find_instance_url(name: str) -> Optional[str]:
     except Exception:
         pass
     return None
-

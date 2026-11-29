@@ -9,8 +9,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from twerk.flow_models import FlowInstance
+from twerk.flow_sync import sync_flow_from_tracker
 from twerk.guide import SKILL_GUIDE_TEXT
-from twerk.models import TrackerConfig, WorkItemDetail, utc_now_iso
+from twerk.models import TrackerConfig, TransitionRecord, WorkItemDetail, normalize_state, utc_now_iso
 from twerk.storage import Storage
 from twerk.youtrack import extract_issue_info, fetch_issue_data, find_instance_url
 
@@ -21,12 +23,17 @@ app = typer.Typer(
 )
 item_app = typer.Typer(
     name="item",
-    help="Manage work items (add, transition, list, show, find).",
+    help="Manage work items (add, transition, list, show, find, iterate).",
     no_args_is_help=True,
 )
 tracker_app = typer.Typer(
     name="tracker",
     help="Configure and manage issue trackers (add, list, show, remove).",
+    no_args_is_help=True,
+)
+flow_app = typer.Typer(
+    name="flow",
+    help="Manage workflow hierarchies and sync from issue trackers (sync, list, show, check, register).",
     no_args_is_help=True,
 )
 skill_app = typer.Typer(
@@ -37,6 +44,7 @@ skill_app = typer.Typer(
 
 app.add_typer(item_app, name="item")
 app.add_typer(tracker_app, name="tracker")
+app.add_typer(flow_app, name="flow")
 app.add_typer(skill_app, name="skill")
 
 console = Console()
@@ -55,9 +63,17 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
     info = f"""[bold]Slug:[/bold] {item.slug}
 [bold]Title:[/bold] {item.title}
 [bold]State:[/bold] [yellow]{item.state}[/yellow]
+[bold]Iteration:[/bold] {item.iteration}
 [bold]Type:[/bold] {item.type or '-'}
 [bold]Key:[/bold] {item.key or '-'} (Tracker: {item.tracker or '-'})
-[bold]Created:[/bold] {item.created_at}
+"""
+    if item.parent_slug:
+        info += f"[bold]Parent Slug:[/bold] {item.parent_slug}\n"
+    if item.blocked_reason:
+        info += f"[bold red]Blocked Reason:[/bold red] {item.blocked_reason}\n"
+    if item.blocked_by:
+        info += f"[bold red]Blocked By:[/bold red] {', '.join(item.blocked_by)}\n"
+    info += f"""[bold]Created:[/bold] {item.created_at}
 [bold]Updated:[/bold] {item.updated_at}
 """
     console.print(Panel(info, title=f"Work Item: {item.slug}", expand=False))
@@ -75,15 +91,24 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
         trans_table.add_column("To State", style="yellow")
         trans_table.add_column("Timestamp", style="dim")
         trans_table.add_column("Artifact", style="cyan")
-        trans_table.add_column("Notes")
+        trans_table.add_column("Details")
 
         for tr in item.transitions:
+            details_parts = []
+            if tr.reason:
+                details_parts.append(f"Reason: {tr.reason}")
+            if tr.blocked_by:
+                details_parts.append(f"Blocked by: {', '.join(tr.blocked_by)}")
+            if tr.notes:
+                details_parts.append(tr.notes)
+            details = "; ".join(details_parts) if details_parts else "-"
+
             trans_table.add_row(
                 tr.from_state or "(start)",
                 tr.to_state,
                 tr.timestamp[:19] if tr.timestamp else "-",
                 tr.artifact or "-",
-                tr.notes or "-",
+                details,
             )
         console.print(trans_table)
 
@@ -108,7 +133,7 @@ def item_add(
         None, "--type", help="Work item type (e.g. bug, feature, task)"
     ),
     state: str = typer.Option(
-        "created", "--state", "-s", help="Initial state of the work item"
+        "to_do", "--state", "-s", help="Initial state of the work item (default: to_do)"
     ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
@@ -139,21 +164,29 @@ def item_add(
     if not title_text:
         title_text = slug
 
+    norm_state = normalize_state(state)
     item = WorkItemDetail(
         slug=slug,
         title=title_text,
         tracker=tracker,
         key=key,
         type=type_,
-        state=state,
+        state=norm_state,
         created_at=utc_now_iso(),
         updated_at=utc_now_iso(),
-        transitions=[],
+        transitions=[
+            TransitionRecord(
+                from_state=None,
+                to_state=norm_state,
+                timestamp=utc_now_iso(),
+                notes="Zarejestrowano zadanie",
+            )
+        ],
         artifacts=[],
     )
 
     storage.save_item(item)
-    console.print(f"[green]✓[/green] Added work item [bold cyan]{slug}[/bold cyan] (state: [yellow]{state}[/yellow])")
+    console.print(f"[green]✓[/green] Added work item [bold cyan]{slug}[/bold cyan] (state: [yellow]{norm_state}[/yellow])")
     console.print(f"  Title: {title_text}")
     if key:
         console.print(f"  Key: {key} ({tracker or 'default'})")
@@ -163,9 +196,15 @@ def item_add(
 @item_app.command("transition")
 def item_transition(
     slug: str = typer.Argument(..., help="Slug of the work item to transition"),
-    state: str = typer.Argument(..., help="New target state (e.g. confirmed, fixed, verified)"),
+    state: str = typer.Argument(..., help="New target state (to_do, in_progress, done, blocked)"),
     artifact: Optional[Path] = typer.Argument(
         None, help="Path to artifact or log file to attach (e.g. confirmation_log.md)"
+    ),
+    reason: Optional[str] = typer.Option(
+        None, "--reason", "-r", help="Reason for blocking the work item (if state is blocked)"
+    ),
+    blocked_by: Optional[List[str]] = typer.Option(
+        None, "--blocked-by", "-b", help="Slug of work item(s) blocking this item"
     ),
     notes: Optional[str] = typer.Option(
         None, "--notes", "-n", help="Optional transition notes"
@@ -174,11 +213,11 @@ def item_transition(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
 ) -> None:
-    """Transition a work item to a new state, optionally archiving an artifact/log."""
+    """Transition a work item to a new state in Kanban workflow."""
     storage = _get_storage(twerk_dir)
 
     if not storage.item_exists(slug):
-        err_console.print(f"[red]Error:[/red] Work item '[bold]{slug}[/bold]' not found in {storage.root}.")
+        err_console.print(f"[red]Błąd:[/red] Work item '[bold]{slug}[/bold]' nie istnieje w {storage.root}.")
         raise typer.Exit(code=1)
 
     try:
@@ -187,15 +226,51 @@ def item_transition(
             to_state=state,
             artifact_path=artifact,
             notes=notes,
+            reason=reason,
+            blocked_by=blocked_by,
         )
-    except FileNotFoundError as e:
-        err_console.print(f"[red]Error:[/red] {e}")
+    except (FileNotFoundError, ValueError, KeyError) as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
         raise typer.Exit(code=1)
 
-    console.print(f"[green]✓[/green] Transitioned [bold cyan]{slug}[/bold cyan] to [bold yellow]{state}[/bold yellow]")
+    console.print(f"[green]✓[/green] Transitioned [bold cyan]{slug}[/bold cyan] to [bold yellow]{updated_item.state}[/bold yellow]")
+    if updated_item.state == "blocked":
+        if reason:
+            console.print(f"  Przyczyna blokady: {reason}")
+        if blocked_by:
+            console.print(f"  Zablokowany przez: {', '.join(blocked_by)}")
     if artifact:
         saved_artifact = storage.item_dir_path(slug) / Path(artifact).name
         console.print(f"  Archived artifact: [dim]{saved_artifact}[/dim]")
+
+
+@item_app.command("iterate")
+def item_iterate(
+    slug: str = typer.Argument(..., help="Slug of the work item to iterate"),
+    title: Optional[str] = typer.Option(
+        None, "--title", "-t", help="Optional title for the new iteration"
+    ),
+    notes: Optional[str] = typer.Option(
+        None, "--notes", "-n", help="Notes describing reason for iteration (e.g. rejection or follow-up)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Create a new iteration for a work item (e.g. after review rejection or bug follow-up)."""
+    storage = _get_storage(twerk_dir)
+    if not storage.item_exists(slug):
+        err_console.print(f"[red]Błąd:[/red] Work item '[bold]{slug}[/bold]' nie istnieje w {storage.root}.")
+        raise typer.Exit(code=1)
+
+    new_item = storage.create_iteration(slug=slug, title=title, notes=notes)
+    console.print(
+        f"[green]✓[/green] Utworzono kolejną iterację zadania: [bold cyan]{new_item.slug}[/bold cyan] "
+        f"(iteracja: [yellow]{new_item.iteration}[/yellow], stan: [yellow]{new_item.state}[/yellow])"
+    )
+    console.print(f"  Poprzednik: {slug}")
+    console.print(f"  Tytuł: {new_item.title}")
+    console.print(f"  Zapisano do: [dim]{storage.item_yaml_path(new_item.slug)}[/dim]")
 
 
 @item_app.command("list")
@@ -441,6 +516,213 @@ def tracker_remove(
             f"[red]Błąd:[/red] Tracker '[bold]{name}[/bold]' nie istnieje w {storage.root}."
         )
         raise typer.Exit(code=1)
+
+
+# ==========================================
+# FLOW COMMANDS
+# ==========================================
+
+@flow_app.command("sync")
+def flow_sync(
+    project: str = typer.Argument(..., help="Project key or identifier (e.g. KGD)"),
+    key: str = typer.Argument(..., help="Issue key to sync flow from (e.g. KGD-15)"),
+    tracker: Optional[str] = typer.Option(
+        None, "--tracker", "-t", help="Tracker profile identifier (e.g. atlfin)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Synchronize workflow and child tasks from issue tracker."""
+    storage = _get_storage(twerk_dir)
+    try:
+        result = sync_flow_from_tracker(
+            storage=storage,
+            project=project,
+            root_key=key,
+            tracker_name=tracker,
+        )
+    except Exception as e:
+        err_console.print(f"[red]Błąd synchronizacji flow:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    story_flow = result["story_flow"]
+    parent_flow = result["parent_flow"]
+    task_refs = result["task_refs"]
+
+    console.print(
+        f"[green]✓[/green] Zsynchronizowano flow dla [bold cyan]{key}[/bold cyan] "
+        f"({story_flow.flow_def}, logicalStatus: [bold yellow]{story_flow.logical_status}[/bold yellow])"
+    )
+    if parent_flow:
+        console.print(
+            f"  Parent Flow: [bold]{parent_flow.id}[/bold] ({parent_flow.flow_def}: {parent_flow.title})"
+        )
+
+    console.print(f"  Powiązane zadania ({len(task_refs)}):")
+    for tr in task_refs:
+        console.print(
+            f"    • [{tr.role}] [cyan]{tr.slug}[/cyan] ({tr.key}) [yellow]{tr.status}[/yellow]"
+        )
+
+
+@flow_app.command("list")
+def flow_list(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter flows by project (e.g. KGD)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """List all tracked flow instances."""
+    storage = _get_storage(twerk_dir)
+    flows_index = storage.load_flows_index()
+    flows = flows_index.flows
+    if project:
+        flows = [f for f in flows if f.project and f.project.lower() == project.lower()]
+
+    if as_json:
+        console.print_json(data=[f.model_dump(mode="json") for f in flows])
+        return
+
+    if not flows:
+        console.print(f"[yellow]Brak zarejestrowanych przepływów (flow) w {storage.root}.[/yellow]")
+        return
+
+    table = Table(
+        title=f"Przepływy robocze / Flows ({storage.root})",
+        show_header=True,
+        header_style="bold magenta",
+    )
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Definicja", style="blue")
+    table.add_column("Projekt", style="green")
+    table.add_column("Status Logiczny", style="bold yellow")
+    table.add_column("Zadania", justify="right")
+    table.add_column("Subflows", justify="right")
+    table.add_column("Tytuł")
+
+    for f in flows:
+        table.add_row(
+            f.id,
+            f.flow_def,
+            f.project or "-",
+            f.logical_status,
+            str(f.tasks_count),
+            str(f.subflows_count),
+            f.title,
+        )
+
+    console.print(table)
+
+
+@flow_app.command("show")
+def flow_show(
+    flow_id: str = typer.Argument(..., help="Flow identifier (e.g. kgd-15)"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Show detailed view of a flow instance and its constituent tasks."""
+    storage = _get_storage(twerk_dir)
+    inst = storage.load_flow_instance(flow_id.lower())
+    if not inst:
+        err_console.print(f"[red]Błąd:[/red] Flow '[bold]{flow_id}[/bold]' nie istnieje w {storage.root}.")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=inst.model_dump(mode="json"))
+        return
+
+    info = f"""[bold]ID:[/bold] {inst.id}
+[bold]Definicja:[/bold] {inst.flow_def}
+[bold]Projekt:[/bold] {inst.project or '-'}
+[bold]Status Logiczny:[/bold] [bold yellow]{inst.logical_status}[/bold yellow]
+[bold]Tytuł:[/bold] {inst.title}
+"""
+    if inst.parent_flow_id:
+        info += f"[bold]Parent Flow:[/bold] {inst.parent_flow_id}\n"
+
+    console.print(Panel(info, title=f"Flow: {inst.id}", expand=False))
+
+    gherkin = inst.props.get("gherkin")
+    if gherkin:
+        console.print(Panel(gherkin, title="Kryteria Akceptacji (Gherkin)", border_style="dim"))
+
+    if inst.subflows:
+        console.print("\n[bold]Podprzepływy (Subflows):[/bold]")
+        sub_table = Table(show_header=True, header_style="bold")
+        sub_table.add_column("ID", style="cyan")
+        sub_table.add_column("Definicja", style="blue")
+        sub_table.add_column("Status Logiczny", style="yellow")
+        sub_table.add_column("Tytuł")
+        for sub_id in inst.subflows:
+            sub = storage.load_flow_instance(sub_id)
+            if sub:
+                sub_table.add_row(sub.id, sub.flow_def, sub.logical_status, sub.title)
+            else:
+                sub_table.add_row(sub_id, "-", "-", "-")
+        console.print(sub_table)
+
+    if inst.tasks:
+        console.print("\n[bold]Zadania w przepływie (Tasks):[/bold]")
+        t_table = Table(show_header=True, header_style="bold")
+        t_table.add_column("Rola", style="magenta")
+        t_table.add_column("Typ", style="dim")
+        t_table.add_column("Slug", style="cyan")
+        t_table.add_column("Klucz", style="blue")
+        t_table.add_column("Stan Kanban", style="yellow")
+
+        for tr in inst.tasks:
+            t_table.add_row(tr.role, tr.type, tr.slug, tr.key or "-", tr.status)
+        console.print(t_table)
+
+
+@flow_app.command("check")
+def flow_check(
+    flow_id: Optional[str] = typer.Argument(None, help="Flow identifier (optional, checks all if omitted)"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Evaluate and update logical status for a flow or all flows."""
+    storage = _get_storage(twerk_dir)
+    if flow_id:
+        inst = storage.evaluate_and_update_flow_status(flow_id.lower())
+        console.print(
+            f"[green]✓[/green] Przeliczono status dla flow [bold cyan]{inst.id}[/bold cyan]: "
+            f"[bold yellow]{inst.logical_status}[/bold yellow]"
+        )
+    else:
+        index = storage.load_flows_index()
+        for f in index.flows:
+            inst = storage.evaluate_and_update_flow_status(f.id)
+            console.print(f"  • {inst.id}: [yellow]{inst.logical_status}[/yellow]")
+        console.print("[green]✓[/green] Przeliczono statusy wszystkich przepływów.")
+
+
+@flow_app.command("register")
+def flow_register(
+    path: Path = typer.Argument(..., help="Path to flow definition file (e.g. kgd/flowdef.yaml)"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Register flow and task definitions into the twerk workspace."""
+    storage = _get_storage(twerk_dir)
+    try:
+        catalog = storage.register_flow_file(path)
+    except Exception as e:
+        err_console.print(f"[red]Błąd rejestracji flow:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    console.print(f"[green]✓[/green] Zarejestrowano definicje z [bold]{path}[/bold]:")
+    console.print(f"  Zdefiniowane flowy: {', '.join(catalog.flows.keys())}")
+    console.print(f"  Zdefiniowane typy zadań: {', '.join(catalog.tasks.keys())}")
+
 
 
 # ==========================================
