@@ -18,6 +18,20 @@ def _slugify(text: str) -> str:
     return re.sub(r"[-\s]+", "-", cleaned)
 
 
+def map_tracker_state_to_kanban(state: Optional[str]) -> str:
+    if not state:
+        return "to_do"
+    s = state.lower().strip()
+    if s in ("fixed", "verified", "done", "resolved", "closed", "complete", "completed"):
+        return "done"
+    if s in ("in progress", "in_progress", "in review", "testing"):
+        return "in_progress"
+    if s in ("blocked", "can't reproduce", "to be discussed"):
+        return "blocked"
+    return "to_do"
+
+
+
 def sync_flow_from_tracker(
     storage: Storage,
     project: str,
@@ -86,29 +100,46 @@ def sync_flow_from_tracker(
 
         sub_info = extract_issue_info(sub)
         sub_type_raw = (sub_info.get("type") or "").lower()
+        sub_state_raw = sub_info.get("state")
         sub_summary = sub_info.get("summary") or sub_key
+        summary_upper = sub_summary.upper()
 
         # Role & type mapping
-        if "scenariusz" in sub_type_raw or "test" in sub_type_raw:
+        if "scenariusz" in sub_type_raw or "test" in sub_type_raw or summary_upper.startswith("TC-"):
             role = "testScenario"
             type_name = "TestTask"
-        elif "bug" in sub_type_raw or "błąd" in sub_type_raw:
+        elif "bug" in sub_type_raw or "błąd" in sub_type_raw or summary_upper.startswith("BUG-") or "problem" in sub_type_raw:
             role = "bug"
             type_name = "BugTask"
+        elif "feedback" in sub_type_raw or summary_upper.startswith("FB-"):
+            role = "feedback"
+            type_name = "FeedbackTask"
         elif "review" in sub_type_raw:
             role = "review"
             type_name = "ReviewTask"
-        elif "feedback" in sub_type_raw:
-            role = "feedback"
-            type_name = "FeedbackTask"
         else:
             role = "code"
             type_name = "CodeTask"
+
+        target_state = map_tracker_state_to_kanban(sub_state_raw)
 
         # Check existing item by key
         existing_item = storage.find_item_by_key(sub_key, tracker=tracker_name)
         if existing_item:
             item = existing_item
+            if item.state != target_state:
+                item.transitions.append(
+                    TransitionRecord(
+                        from_state=item.state,
+                        to_state=target_state,
+                        timestamp=utc_now_iso(),
+                        notes=f"Aktualizacja stanu z trackera: {sub_state_raw or 'nieokreślony'}",
+                    )
+                )
+                item.state = target_state
+                item.type = role
+                item.updated_at = utc_now_iso()
+                storage.save_item(item)
         else:
             # Generate slug
             prefix = sub_summary.split(":")[0].strip() if ":" in sub_summary else sub_key
@@ -125,15 +156,15 @@ def sync_flow_from_tracker(
                 tracker=tracker_name,
                 key=sub_key,
                 type=role,
-                state="to_do",
+                state=target_state,
                 created_at=utc_now_iso(),
                 updated_at=utc_now_iso(),
                 transitions=[
                     TransitionRecord(
                         from_state=None,
-                        to_state="to_do",
+                        to_state=target_state,
                         timestamp=utc_now_iso(),
-                        notes=f"Zsynchronizowano z {sub_key} ({tracker_name})",
+                        notes=f"Zsynchronizowano z {sub_key} (stan trackera: {sub_state_raw or 'nieokreślony'})",
                     )
                 ],
                 artifacts=[],
