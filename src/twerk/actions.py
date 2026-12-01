@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from twerk.flow_models import FlowTaskRef, TaskDefinition
-from twerk.models import NextAction, WorkItemDetail, normalize_state
+from twerk.models import NextAction, TransitionRecord, WorkItemDetail, normalize_state, utc_now_iso
 from twerk.storage import Storage
 from twerk.youtrack import (
     DEFAULT_YOUTRACK_STATE_MAP,
@@ -108,6 +108,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
     state = normalize_state(item.state)
     slug = item.slug
     task_def = resolve_task_definition(item, storage)
+    dir_flag = f" --dir {storage.root.resolve()}"
 
     rules = task_def.rules if task_def else {}
     artifact_req = task_def.artifact_required if task_def else None
@@ -118,7 +119,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="start",
                 label="Rozpocznij",
-                command=f"twerk item transition {slug} in_progress",
+                command=f"twerk item transition {slug} in_progress{dir_flag}",
                 target_state="in_progress",
             )
         )
@@ -126,7 +127,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="block",
                 label="Zablokuj",
-                command=f"twerk item transition {slug} blocked --reason '<powód>'",
+                command=f"twerk item transition {slug} blocked --reason '<powód>'{dir_flag}",
                 target_state="blocked",
                 requires_reason=True,
             )
@@ -143,7 +144,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                 NextAction(
                     id="accept",
                     label="Zaakceptuj",
-                    command=f"twerk item act {slug} accept",
+                    command=f"twerk item act {slug} accept{dir_flag}",
                     target_state="done",
                     artifact_required=artifact_req,
                 )
@@ -154,7 +155,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                 NextAction(
                     id="complete",
                     label="Zakończ",
-                    command=f"twerk item transition {slug} done",
+                    command=f"twerk item transition {slug} done{dir_flag}",
                     target_state="done",
                     artifact_required=artifact_req,
                     creates_item=creates,
@@ -168,7 +169,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                     NextAction(
                         id="reject",
                         label="Odrzuć (zgłoś błąd)",
-                        command=f"twerk item act {slug} reject --reason '<opis błędu>'",
+                        command=f"twerk item act {slug} reject --reason '<opis błędu>'{dir_flag}",
                         target_state="blocked",
                         requires_reason=True,
                         creates_item="BugTask",
@@ -179,7 +180,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                     NextAction(
                         id="reject",
                         label="Odrzuć (nowa iteracja)",
-                        command=f"twerk item act {slug} reject --reason '<powód odrzucenia>'",
+                        command=f"twerk item act {slug} reject --reason '<powód odrzucenia>'{dir_flag}",
                         target_state="done",
                         requires_reason=True,
                         creates_item="iteration",
@@ -191,7 +192,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                 NextAction(
                     id="notabug",
                     label="Nie jest błędem (Not a Bug)",
-                    command=f"twerk item act {slug} notabug --reason '<uzasadnienie>'",
+                    command=f"twerk item act {slug} notabug --reason '<uzasadnienie>'{dir_flag}",
                     target_state="done",
                     requires_reason=True,
                 )
@@ -201,7 +202,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="pause",
                 label="Wstrzymaj (Do zrobienia)",
-                command=f"twerk item transition {slug} to_do",
+                command=f"twerk item transition {slug} to_do{dir_flag}",
                 target_state="to_do",
             )
         )
@@ -209,7 +210,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="block",
                 label="Zablokuj",
-                command=f"twerk item transition {slug} blocked --reason '<powód>'",
+                command=f"twerk item transition {slug} blocked --reason '<powód>'{dir_flag}",
                 target_state="blocked",
                 requires_reason=True,
             )
@@ -221,7 +222,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="unblock",
                 label="Odblokuj (W trakcie)",
-                command=f"twerk item transition {slug} in_progress",
+                command=f"twerk item transition {slug} in_progress{dir_flag}",
                 target_state="in_progress",
             )
         )
@@ -229,7 +230,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="unblock_to_do",
                 label="Odblokuj (Do zrobienia)",
-                command=f"twerk item transition {slug} to_do",
+                command=f"twerk item transition {slug} to_do{dir_flag}",
                 target_state="to_do",
             )
         )
@@ -241,7 +242,7 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             NextAction(
                 id="iterate",
                 label="Nowa iteracja",
-                command=f"twerk item iterate {slug}",
+                command=f"twerk item iterate {slug}{dir_flag}",
                 target_state="to_do",
                 creates_item="iteration",
             )
@@ -331,6 +332,81 @@ def sync_transition_to_tracker(
     }
 
 
+def apply_done_rules(item: WorkItemDetail, storage: Storage) -> List[WorkItemDetail]:
+    """Applies declarative flowdef 'done' rules when an item reaches 'done' state.
+
+    For example, CodeTask (and inherited BugTask) with `rules.done: ReviewTask(this, pr)`
+    idempotently creates a follow-up `review-<slug>` item in `to_do` state.
+    """
+    if normalize_state(item.state) != "done":
+        return []
+
+    task_def = resolve_task_definition(item, storage)
+    if not task_def:
+        return []
+
+    done_rule = task_def.rules.get("done", "")
+    if not done_rule:
+        return []
+
+    created: List[WorkItemDetail] = []
+    if "reviewtask" in done_rule.lower():
+        review_slug = f"review-{item.slug}"
+        if not storage.item_exists(review_slug):
+            now = utc_now_iso()
+            desc_lines = [
+                f"Code Review dla zakończonego zadania `{item.slug}` ({item.title}).",
+            ]
+            ws = storage.get_workspace(item.slug)
+            if ws:
+                desc_lines.append(f"- Gałąź: `{ws.branch}` (baza: `{ws.base_branch}`)")
+                desc_lines.append(f"- Worktree: `{ws.worktree_path}`")
+            if item.artifacts:
+                desc_lines.append(f"- Artefakty źródłowe: {', '.join(item.artifacts)}")
+
+            review_item = WorkItemDetail(
+                slug=review_slug,
+                title=f"Code Review: {item.title}",
+                tracker=item.tracker,
+                key=item.key,
+                type="review",
+                state="to_do",
+                iteration=item.iteration,
+                parent_slug=item.slug,
+                description="\n".join(desc_lines),
+                created_at=now,
+                updated_at=now,
+                transitions=[
+                    TransitionRecord(
+                        from_state=None,
+                        to_state="to_do",
+                        timestamp=now,
+                        notes=f"Utworzono automatycznie po zakończeniu {item.slug} (reguła: {done_rule})",
+                    )
+                ],
+                artifacts=[],
+            )
+            storage.save_item(review_item)
+            created.append(review_item)
+
+            # Attach ReviewTask to any flow owning the source item and recompute logicalStatus
+            for flow in storage.find_flows_for_item(item.slug):
+                if not any(t.slug == review_item.slug for t in flow.tasks):
+                    flow.tasks.append(
+                        FlowTaskRef(
+                            role="review",
+                            type="ReviewTask",
+                            slug=review_item.slug,
+                            key=review_item.key,
+                            status=review_item.state,
+                        )
+                    )
+                    storage.save_flow_instance(flow)
+                    storage.evaluate_and_update_flow_status(flow.id, visited=set())
+
+    return created
+
+
 def execute_item_action(
     slug: str,
     action_id: str,
@@ -408,20 +484,27 @@ def execute_item_action(
             notes=notes,
         )
     elif action.id == "reject" and action.creates_item == "iteration":
-        # ReviewTask rejection -> mark review done & iterate linked code task (if found in flow)
+        # ReviewTask rejection -> mark review done & iterate linked code/bug task
         updated_item = storage.transition_item(
             slug=slug,
             to_state="done",
             artifact_path=artifact_path,
             notes=f"Rejected: {reason}" if reason else (notes or "Rejected"),
         )
-        # Try to locate latest code task in same flow to iterate
+        # Prefer explicit parent_slug (e.g. review-bug-kgd-180 -> bug-kgd-180),
+        # fallback to latest code/bug task in the same flow.
         target_code_slug: Optional[str] = None
-        for flow in storage.find_flows_for_item(item.slug):
-            code_refs = [t for t in flow.tasks if t.role == "code" or t.type == "CodeTask"]
-            if code_refs:
-                target_code_slug = code_refs[-1].slug
-                break
+        if item.parent_slug and storage.item_exists(item.parent_slug):
+            target_code_slug = item.parent_slug
+        else:
+            for flow in storage.find_flows_for_item(item.slug):
+                code_refs = [
+                    t for t in flow.tasks
+                    if t.role in ("code", "bug") or t.type in ("CodeTask", "BugTask")
+                ]
+                if code_refs:
+                    target_code_slug = code_refs[-1].slug
+                    break
         if target_code_slug:
             new_iter = storage.create_iteration(
                 slug=target_code_slug,
@@ -447,6 +530,8 @@ def execute_item_action(
             blocked_by=blocked_by,
             notes=notes or (f"Action: {action.id}" if action.id == "accept" else None),
         )
+        if updated_item.state == "done":
+            created_items.extend(apply_done_rules(updated_item, storage))
 
     tracker_sync_info = None
     if sync_tracker or should_auto_sync_tracker(updated_item, storage):

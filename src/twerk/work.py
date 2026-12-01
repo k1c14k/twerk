@@ -95,9 +95,16 @@ def build_work_prompt(
         if gherkin:
             flow_section += f"\n### Kryteria Akceptacji (Gherkin)\n```gherkin\n{gherkin}\n```\n"
 
-    env_section = ""
+    twerk_dir_resolved = str(storage.root.resolve())
+    env_parts = []
     if project and project.env_instructions:
-        env_section = f"## Środowisko i instrukcje projektu ({project.name})\n{project.env_instructions.strip()}\n"
+        env_parts.append(f"## Środowisko i instrukcje projektu ({project.name})\n{project.env_instructions.strip()}")
+    env_parts.append(
+        f"## Katalog danych twerk\n"
+        f"Wszystkie wywołania `twerk` wykonuj ZAWSZE z flagą `--dir {twerk_dir_resolved}`. "
+        f"NIGDY nie twórz katalogu `./twerked` wewnątrz repozytorium ani worktree."
+    )
+    env_section = "\n\n".join(env_parts) + "\n"
 
     artifacts_section = _format_artifacts_md(artifacts, parent_artifacts)
 

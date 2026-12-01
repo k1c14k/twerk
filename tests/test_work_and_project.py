@@ -89,6 +89,8 @@ def test_project_config_and_work_prompt(tmp_path: Path):
     assert "Scenario: FIFO 100 EUR" in data["prompt"]
     assert "docker-compose.test.yml" in data["prompt"]
     assert "fix_log.md" in data["prompt"]
+    assert f"--dir {twerk_dir.resolve()}" in data["prompt"]
+    assert all(f"--dir {twerk_dir.resolve()}" in a["command"] for a in data["next_actions"])
 
 
 def test_work_prepare_and_cleanup_git_worktree(tmp_path: Path):

@@ -313,26 +313,41 @@ class Storage:
         return new_item
 
     def find_item_by_key(
-        self, key: str, tracker: Optional[str] = None
+        self,
+        key: str,
+        tracker: Optional[str] = None,
+        type_: Optional[str] = None,
     ) -> Optional[WorkItemDetail]:
-        """Finds the latest iteration of a work item matching key (and optional tracker)."""
+        """Finds the latest iteration of a work item matching key (and optional tracker/type)."""
         index = self.load_index()
         key_norm = key.strip().lower()
         tracker_norm = tracker.strip().lower() if tracker else None
+        type_norm = type_.strip().lower() if type_ else None
 
         matches: List[WorkItemSummary] = []
         for summary in index.items:
             if summary.key and summary.key.strip().lower() == key_norm:
-                if tracker_norm is None:
-                    matches.append(summary)
-                elif summary.tracker and summary.tracker.strip().lower() == tracker_norm:
-                    matches.append(summary)
+                if tracker_norm is not None:
+                    if not summary.tracker or summary.tracker.strip().lower() != tracker_norm:
+                        continue
+                if type_norm is not None:
+                    if not summary.type or summary.type.strip().lower() != type_norm:
+                        continue
+                matches.append(summary)
 
         if not matches:
             return None
 
-        # Prefer highest iteration, then most recently updated / added
-        best = max(matches, key=lambda s: (s.iteration, s.updated_at or ""))
+        # When type is unspecified, prefer primary work items over follow-up review items,
+        # then highest iteration, then most recently updated.
+        best = max(
+            matches,
+            key=lambda s: (
+                1 if (type_norm is not None or (s.type or "").lower() != "review") else 0,
+                s.iteration,
+                s.updated_at or "",
+            ),
+        )
         return self.load_item(best.slug)
 
     def ensure_item(
@@ -346,7 +361,7 @@ class Storage:
         description: Optional[str] = None,
         state: str = "to_do",
     ) -> Tuple[WorkItemDetail, bool]:
-        """Idempotently fetches an existing item (by slug or key+tracker) or creates a new one.
+        """Idempotently fetches an existing item (by slug or key+tracker+type) or creates a new one.
 
         Returns (item, created).
         """
@@ -356,7 +371,7 @@ class Storage:
                 return existing, False
 
         if key:
-            existing = self.find_item_by_key(key=key, tracker=tracker)
+            existing = self.find_item_by_key(key=key, tracker=tracker, type_=type_)
             if existing:
                 return existing, False
 

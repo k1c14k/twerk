@@ -146,3 +146,92 @@ def test_transition_sync_tracker_opt_in_and_state_mapping(mock_update, mock_comm
     mock_update.assert_called_once_with(key="KGD-128", target_state="Verified", tracker="atlfin")
     mock_comment.assert_called_once()
     assert "testing_log.md" in mock_comment.call_args.kwargs["text"]
+
+
+def test_done_rule_auto_creates_review_task_and_reconcile(tmp_path: Path):
+    twerk_dir = tmp_path / "twerked"
+    storage = Storage(twerk_dir)
+    storage.register_flow_file(KGD_FLOWDEF)
+
+    # 1. BugTask -> in_progress -> done via `item transition` creates review-bug-kgd-180
+    storage.save_item(
+        WorkItemDetail(
+            slug="bug-kgd-180",
+            title="BUG-037: HTTP 500",
+            tracker="atlfin",
+            key="KGD-180",
+            type="bug",
+            state="in_progress",
+        )
+    )
+    fix_log = tmp_path / "fixed_log.md"
+    fix_log.write_text("# Fixed", encoding="utf-8")
+
+    res_done = runner.invoke(
+        app,
+        ["item", "transition", "bug-kgd-180", "done", str(fix_log), "--json", "--dir", str(twerk_dir)],
+    )
+    assert res_done.exit_code == 0, res_done.output
+    done_payload = json.loads(res_done.output)
+    assert len(done_payload["created_items"]) == 1
+    review = done_payload["created_items"][0]
+    assert review["slug"] == "review-bug-kgd-180"
+    assert review["type"] == "review"
+    assert review["state"] == "to_do"
+    assert review["parent_slug"] == "bug-kgd-180"
+
+    # 2. Ensure with --type bug still returns bug-kgd-180 (not the review)
+    res_ens_bug = runner.invoke(
+        app,
+        ["item", "ensure", "--key", "KGD-180", "--tracker", "atlfin", "--type", "bug", "--json", "--dir", str(twerk_dir)],
+    )
+    assert res_ens_bug.exit_code == 0
+    assert json.loads(res_ens_bug.output)["slug"] == "bug-kgd-180"
+
+    # 3. Rejecting review-bug-kgd-180 iterates bug-kgd-180 -> bug-kgd-180-v2 even without FlowInstance
+    runner.invoke(app, ["item", "act", "review-bug-kgd-180", "start", "--dir", str(twerk_dir)])
+    res_rej = runner.invoke(
+        app,
+        ["item", "act", "review-bug-kgd-180", "reject", "--reason", "Brak testu", "--json", "--dir", str(twerk_dir)],
+    )
+    assert res_rej.exit_code == 0, res_rej.output
+    rej_data = json.loads(res_rej.output)
+    assert rej_data["item"]["state"] == "done"
+    assert rej_data["created_items"][0]["slug"] == "bug-kgd-180-v2"
+
+    # 4. Reconcile creates missing review for an already-done CodeTask and is idempotent
+    storage.save_item(
+        WorkItemDetail(
+            slug="code-legacy",
+            title="Legacy completed code task",
+            tracker="atlfin",
+            key="KGD-200",
+            type="code",
+            state="done",
+        )
+    )
+    res_rec1 = runner.invoke(app, ["item", "reconcile", "code-legacy", "--json", "--dir", str(twerk_dir)])
+    assert res_rec1.exit_code == 0
+    assert json.loads(res_rec1.output)["created_items"][0]["slug"] == "review-code-legacy"
+
+    res_rec2 = runner.invoke(app, ["item", "reconcile", "code-legacy", "--json", "--dir", str(twerk_dir)])
+    assert res_rec2.exit_code == 0
+    assert json.loads(res_rec2.output)["created_items"] == []
+
+    # 5. notabug does NOT create a ReviewTask
+    storage.save_item(
+        WorkItemDetail(
+            slug="bug-false-alarm",
+            title="False alarm",
+            type="bug",
+            state="in_progress",
+        )
+    )
+    res_nb = runner.invoke(
+        app,
+        ["item", "act", "bug-false-alarm", "notabug", "--reason", "By design", "--json", "--dir", str(twerk_dir)],
+    )
+    assert res_nb.exit_code == 0
+    assert json.loads(res_nb.output)["created_items"] == []
+    assert not storage.item_exists("review-bug-false-alarm")
+

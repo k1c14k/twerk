@@ -9,6 +9,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from twerk.actions import (
+    apply_done_rules,
     compute_next_actions,
     execute_item_action,
     should_auto_sync_tracker,
@@ -118,7 +119,7 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
     if artifacts_info:
         console.print("\n[bold]Artifacts / Logs:[/bold]")
         for art in artifacts_info:
-            console.print(f"  • {art.name} [{art.kind}] ([dim]{art.path}[/dim])")
+            console.print(f"  • {art.name} ({art.kind}) ([dim]{art.path}[/dim])")
 
     if item.transitions:
         console.print("\n[bold]Transition History:[/bold]")
@@ -291,7 +292,7 @@ def item_ensure(
     if slug and storage.item_exists(slug):
         existing = storage.load_item(slug)
     elif key:
-        existing = storage.find_item_by_key(key=key, tracker=tracker)
+        existing = storage.find_item_by_key(key=key, tracker=tracker, type_=type_)
 
     if existing:
         if as_json:
@@ -393,6 +394,10 @@ def item_transition(
         err_console.print(f"[red]Błąd:[/red] {e}")
         raise typer.Exit(code=1)
 
+    created_items: List[WorkItemDetail] = []
+    if updated_item.state == "done":
+        created_items = apply_done_rules(updated_item, storage)
+
     tracker_sync_info = None
     if sync_tracker or should_auto_sync_tracker(updated_item, storage):
         art_name = Path(artifact).name if artifact else None
@@ -408,7 +413,14 @@ def item_transition(
 
     if as_json:
         console.print_json(
-            data=_item_json_payload(updated_item, storage, extra={"tracker_sync": tracker_sync_info})
+            data=_item_json_payload(
+                updated_item,
+                storage,
+                extra={
+                    "tracker_sync": tracker_sync_info,
+                    "created_items": [_item_json_payload(c, storage) for c in created_items],
+                },
+            )
         )
         return
 
@@ -421,9 +433,62 @@ def item_transition(
     if artifact:
         saved_artifact = storage.item_dir_path(slug) / Path(artifact).name
         console.print(f"  Archived artifact: [dim]{saved_artifact}[/dim]")
+    for created in created_items:
+        console.print(
+            f"  Utworzono powiązane zadanie: [bold cyan]{created.slug}[/bold cyan] "
+            f"(typ: {created.type or '-'}, stan: [yellow]{created.state}[/yellow])"
+        )
     if tracker_sync_info:
         status_icon = "[green]✓[/green]" if tracker_sync_info.get("synced") else "[yellow]![/yellow]"
         console.print(f"  Tracker sync: {status_icon} {tracker_sync_info.get('message')}")
+
+
+@item_app.command("reconcile")
+def item_reconcile(
+    slug: Optional[str] = typer.Argument(
+        None, help="Optional slug to reconcile (all done items if omitted)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Apply missing flowdef follow-up rules (e.g. create ReviewTask) for already completed items."""
+    storage = _get_storage(twerk_dir)
+    targets: List[WorkItemDetail] = []
+
+    if slug:
+        item = storage.load_item(slug)
+        if not item:
+            err_console.print(f"[red]Błąd:[/red] Work item '[bold]{slug}[/bold]' nie istnieje w {storage.root}.")
+            raise typer.Exit(code=1)
+        targets.append(item)
+    else:
+        for summary in storage.load_index().items:
+            if summary.state == "done":
+                loaded = storage.load_item(summary.slug)
+                if loaded:
+                    targets.append(loaded)
+
+    created_all: List[WorkItemDetail] = []
+    for item in targets:
+        created_all.extend(apply_done_rules(item, storage))
+
+    if as_json:
+        console.print_json(
+            data={"created_items": [_item_json_payload(c, storage) for c in created_all]}
+        )
+        return
+
+    if not created_all:
+        console.print("[yellow]Brak brakujących zadań następczych do utworzenia.[/yellow]")
+        return
+
+    for created in created_all:
+        console.print(
+            f"[green]✓[/green] Utworzono brakujące zadanie: [bold cyan]{created.slug}[/bold cyan] "
+            f"(typ: {created.type or '-'}, rodzic: {created.parent_slug or '-'}, stan: [yellow]{created.state}[/yellow])"
+        )
 
 
 @item_app.command("act")

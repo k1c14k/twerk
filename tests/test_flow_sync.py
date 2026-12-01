@@ -124,12 +124,24 @@ def test_flow_sync_and_status_evaluation(mock_links, mock_data, tmp_path: Path):
     inst_updated = storage.load_flow_instance("kgd-15")
     assert inst_updated.logical_status == "in_progress"
 
-    # Transition all tasks to done
+    # Transition initial tasks to done (CodeTask/BugTask automatically spawn ReviewTasks in to_do)
     for t in inst_updated.tasks:
         if t.status != "done":
             if t.status == "to_do":
                 runner.invoke(app, ["item", "transition", t.slug, "in_progress", "--dir", str(twerk_dir)])
             runner.invoke(app, ["item", "transition", t.slug, "done", "--dir", str(twerk_dir)])
+
+    # Flow must still be in_progress because ReviewTasks spawned for CodeTask/BugTask are pending
+    inst_pending_review = storage.load_flow_instance("kgd-15")
+    assert inst_pending_review.logical_status == "in_progress"
+    review_tasks = [t for t in inst_pending_review.tasks if t.role == "review"]
+    assert len(review_tasks) >= 2
+    assert all(rt.status == "to_do" for rt in review_tasks)
+
+    # Complete all spawned ReviewTasks -> flow becomes done
+    for rt in review_tasks:
+        runner.invoke(app, ["item", "act", rt.slug, "start", "--dir", str(twerk_dir)])
+        runner.invoke(app, ["item", "act", rt.slug, "accept", "--dir", str(twerk_dir)])
 
     # Check flow status
     runner.invoke(app, ["flow", "check", "kgd-15", "--dir", str(twerk_dir)])
