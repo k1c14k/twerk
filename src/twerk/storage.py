@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
-from typing import Optional, List
+from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from twerk.flow_evaluator import evaluate_logical_status
@@ -19,17 +20,28 @@ from twerk.flow_models import (
 from twerk.models import (
     ALLOWED_TRANSITIONS,
     VALID_ITEM_STATES,
+    ArtifactInfo,
     IndexData,
+    ProjectConfig,
+    ProjectsData,
     TrackerConfig,
     TrackersData,
     TransitionRecord,
     WorkItemDetail,
     WorkItemSummary,
+    WorkspacesData,
+    WorktreeSession,
+    infer_artifact_kind,
     normalize_state,
     utc_now_iso,
 )
 
 DEFAULT_DIR_NAME = "./twerked"
+
+
+def _slugify(text: str) -> str:
+    cleaned = re.sub(r"[^\w\s-]", "", text).strip().lower()
+    return re.sub(r"[-\s]+", "-", cleaned)
 
 
 class Storage:
@@ -54,6 +66,14 @@ class Storage:
     @property
     def trackers_path(self) -> Path:
         return self.root / "trackers.yaml"
+
+    @property
+    def projects_path(self) -> Path:
+        return self.root / "projects.yaml"
+
+    @property
+    def workspaces_path(self) -> Path:
+        return self.root / "workspaces.yaml"
 
     def item_yaml_path(self, slug: str) -> Path:
         return self.root / f"{slug}.yaml"
@@ -116,7 +136,7 @@ class Storage:
         self.save_index(index)
 
     def add_artifact(self, slug: str, src_path: Path | str) -> str:
-        """Copies artifact/log to .twerked/{slug}/filename and returns filename."""
+        """Copies artifact/log to twerked/{slug}/filename and returns filename."""
         src = Path(src_path).resolve()
         if not src.exists():
             raise FileNotFoundError(f"Source artifact file not found: {src}")
@@ -126,8 +146,42 @@ class Storage:
 
         filename = src.name
         dest = dest_dir / filename
-        shutil.copy2(src, dest)
+        if src != dest.resolve():
+            shutil.copy2(src, dest)
         return filename
+
+    def get_item_artifacts_info(self, slug: str) -> List[ArtifactInfo]:
+        """Returns rich metadata with absolute paths for all artifacts of an item."""
+        item = self.load_item(slug)
+        item_dir = self.item_dir_path(slug)
+
+        names: List[str] = []
+        seen: set[str] = set()
+
+        if item:
+            for name in item.artifacts:
+                if name not in seen:
+                    names.append(name)
+                    seen.add(name)
+
+        if item_dir.exists() and item_dir.is_dir():
+            for child in sorted(item_dir.iterdir(), key=lambda p: p.name):
+                if child.is_file() and child.name not in seen:
+                    names.append(child.name)
+                    seen.add(child.name)
+
+        result: List[ArtifactInfo] = []
+        for name in names:
+            art_path = (item_dir / name).resolve()
+            result.append(
+                ArtifactInfo(
+                    name=name,
+                    path=str(art_path),
+                    exists=art_path.exists(),
+                    kind=infer_artifact_kind(name),
+                )
+            )
+        return result
 
     def validate_transition(self, current_state: str, new_state: str) -> None:
         curr_norm = normalize_state(current_state)
@@ -208,10 +262,14 @@ class Storage:
             raise KeyError(f"Work item '{slug}' not found.")
 
         next_iter = item.iteration + 1
-        root_slug = item.parent_slug or item.slug
+        root_slug = re.sub(r"-v\d+$", "", item.slug)
         next_slug = f"{root_slug}-v{next_iter}"
+        while self.item_exists(next_slug):
+            next_iter += 1
+            next_slug = f"{root_slug}-v{next_iter}"
 
-        new_title = title or f"{item.title} (iteracja {next_iter})"
+        base_title = re.sub(r"\s*\(iteracja\s+\d+\)$", "", item.title)
+        new_title = title or f"{base_title} (iteracja {next_iter})"
         new_item = WorkItemDetail(
             slug=next_slug,
             title=new_title,
@@ -221,6 +279,7 @@ class Storage:
             state="to_do",
             iteration=next_iter,
             parent_slug=item.slug,
+            description=item.description,
             created_at=utc_now_iso(),
             updated_at=utc_now_iso(),
             transitions=[
@@ -234,23 +293,120 @@ class Storage:
             artifacts=[],
         )
         self.save_item(new_item)
+
+        # Attach new iteration to any flow that owns the predecessor
+        for flow in self.find_flows_for_item(item.slug):
+            prev_ref = next((t for t in flow.tasks if t.slug == item.slug), None)
+            if prev_ref and not any(t.slug == new_item.slug for t in flow.tasks):
+                flow.tasks.append(
+                    FlowTaskRef(
+                        role=prev_ref.role,
+                        type=prev_ref.type,
+                        slug=new_item.slug,
+                        key=new_item.key,
+                        status=new_item.state,
+                    )
+                )
+                self.save_flow_instance(flow)
+                self.evaluate_and_update_flow_status(flow.id, visited=set())
+
         return new_item
 
     def find_item_by_key(
         self, key: str, tracker: Optional[str] = None
     ) -> Optional[WorkItemDetail]:
+        """Finds the latest iteration of a work item matching key (and optional tracker)."""
         index = self.load_index()
         key_norm = key.strip().lower()
         tracker_norm = tracker.strip().lower() if tracker else None
 
+        matches: List[WorkItemSummary] = []
         for summary in index.items:
             if summary.key and summary.key.strip().lower() == key_norm:
                 if tracker_norm is None:
-                    return self.load_item(summary.slug)
-                if summary.tracker and summary.tracker.strip().lower() == tracker_norm:
-                    return self.load_item(summary.slug)
+                    matches.append(summary)
+                elif summary.tracker and summary.tracker.strip().lower() == tracker_norm:
+                    matches.append(summary)
 
-        return None
+        if not matches:
+            return None
+
+        # Prefer highest iteration, then most recently updated / added
+        best = max(matches, key=lambda s: (s.iteration, s.updated_at or ""))
+        return self.load_item(best.slug)
+
+    def ensure_item(
+        self,
+        *,
+        slug: Optional[str] = None,
+        key: Optional[str] = None,
+        tracker: Optional[str] = None,
+        type_: Optional[str] = None,
+        title: Optional[str] = None,
+        description: Optional[str] = None,
+        state: str = "to_do",
+    ) -> Tuple[WorkItemDetail, bool]:
+        """Idempotently fetches an existing item (by slug or key+tracker) or creates a new one.
+
+        Returns (item, created).
+        """
+        if slug and self.item_exists(slug):
+            existing = self.load_item(slug)
+            if existing:
+                return existing, False
+
+        if key:
+            existing = self.find_item_by_key(key=key, tracker=tracker)
+            if existing:
+                return existing, False
+
+        norm_state = normalize_state(state)
+        if norm_state not in VALID_ITEM_STATES:
+            valid_list = ", ".join(sorted(VALID_ITEM_STATES))
+            raise ValueError(f"Nieznany stan '{state}'. Dozwolone stany Kanban: {valid_list}")
+
+        resolved_slug = slug
+        if not resolved_slug:
+            base_parts = []
+            if type_:
+                base_parts.append(type_)
+            if key:
+                base_parts.append(key)
+            elif title:
+                base_parts.append(title[:40])
+            if not base_parts:
+                raise ValueError("Wymagany co najmniej jeden z parametrów: --slug lub --key.")
+            slug_base = _slugify("-".join(base_parts))
+            resolved_slug = slug_base
+            counter = 2
+            while self.item_exists(resolved_slug):
+                resolved_slug = f"{slug_base}-{counter}"
+                counter += 1
+
+        resolved_title = (title or "").strip() or key or resolved_slug
+        now = utc_now_iso()
+        new_item = WorkItemDetail(
+            slug=resolved_slug,
+            title=resolved_title,
+            tracker=tracker,
+            key=key,
+            type=type_,
+            state=norm_state,
+            description=description,
+            created_at=now,
+            updated_at=now,
+            transitions=[
+                TransitionRecord(
+                    from_state=None,
+                    to_state=norm_state,
+                    timestamp=now,
+                    notes="Zarejestrowano zadanie (ensure)",
+                )
+            ],
+            artifacts=[],
+        )
+        self.save_item(new_item)
+        return new_item, True
 
     # Tracker operations
     def load_trackers(self) -> TrackersData:
@@ -297,6 +453,120 @@ class Storage:
             return True
         return False
 
+    # Project operations (multi-project support)
+    def load_projects(self) -> ProjectsData:
+        if not self.projects_path.exists():
+            return ProjectsData(projects=[])
+        with open(self.projects_path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return ProjectsData.model_validate(raw)
+
+    def save_projects(self, data: ProjectsData) -> None:
+        self.ensure_root()
+        d = data.model_dump(mode="json")
+        with open(self.projects_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(d, f, sort_keys=False, allow_unicode=True)
+
+    def get_project(self, name: str) -> Optional[ProjectConfig]:
+        projects = self.load_projects()
+        for p in projects.projects:
+            if p.name.lower() == name.lower():
+                return p
+        return None
+
+    def save_project(self, project: ProjectConfig) -> None:
+        data = self.load_projects()
+        updated = []
+        found = False
+        for existing in data.projects:
+            if existing.name.lower() == project.name.lower():
+                updated.append(project)
+                found = True
+            else:
+                updated.append(existing)
+        if not found:
+            updated.append(project)
+        data.projects = updated
+        self.save_projects(data)
+
+    def remove_project(self, name: str) -> bool:
+        data = self.load_projects()
+        original_len = len(data.projects)
+        data.projects = [p for p in data.projects if p.name.lower() != name.lower()]
+        if len(data.projects) < original_len:
+            self.save_projects(data)
+            return True
+        return False
+
+    def find_project_for_item(self, item: WorkItemDetail) -> Optional[ProjectConfig]:
+        # 1. Check owning flow's project
+        flows = self.find_flows_for_item(item.slug)
+        for fl in flows:
+            if fl.project:
+                proj = self.get_project(fl.project)
+                if proj:
+                    return proj
+
+        # 2. Check key prefix (e.g. KGD-180 -> KGD)
+        if item.key and "-" in item.key:
+            prefix = item.key.split("-", 1)[0]
+            proj = self.get_project(prefix)
+            if proj:
+                return proj
+
+        # 3. Check tracker matching project
+        if item.tracker:
+            for p in self.load_projects().projects:
+                if p.tracker and p.tracker.lower() == item.tracker.lower():
+                    return p
+
+        return None
+
+    # Worktree session operations
+    def load_workspaces(self) -> WorkspacesData:
+        if not self.workspaces_path.exists():
+            return WorkspacesData(workspaces=[])
+        with open(self.workspaces_path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return WorkspacesData.model_validate(raw)
+
+    def save_workspaces(self, data: WorkspacesData) -> None:
+        self.ensure_root()
+        d = data.model_dump(mode="json")
+        with open(self.workspaces_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(d, f, sort_keys=False, allow_unicode=True)
+
+    def get_workspace(self, slug: str) -> Optional[WorktreeSession]:
+        data = self.load_workspaces()
+        for ws in data.workspaces:
+            if ws.slug == slug:
+                return ws
+        return None
+
+    def save_workspace(self, session: WorktreeSession) -> None:
+        data = self.load_workspaces()
+        updated = []
+        found = False
+        for ws in data.workspaces:
+            if ws.slug == session.slug:
+                updated.append(session)
+                found = True
+            else:
+                updated.append(ws)
+        if not found:
+            updated.append(session)
+        data.workspaces = updated
+        self.save_workspaces(data)
+
+    def remove_workspace(self, slug: str) -> bool:
+        data = self.load_workspaces()
+        original_len = len(data.workspaces)
+        data.workspaces = [ws for ws in data.workspaces if ws.slug != slug]
+        if len(data.workspaces) < original_len:
+            self.save_workspaces(data)
+            return True
+        return False
+
     # Flow Definition Catalog Operations
     @property
     def flowdefs_path(self) -> Path:
@@ -322,15 +592,25 @@ class Storage:
         raw_flows = raw.get("flows", {})
         for name, f_data in raw_flows.items():
             if isinstance(f_data, dict):
-                f_data["name"] = name
-                if "logicalStatus" in f_data and "logical_status" not in f_data:
-                    f_data["logical_status"] = f_data.pop("logicalStatus")
-                catalog.flows[name] = FlowDefinition.model_validate(f_data)
+                f_copy = dict(f_data)
+                f_copy["name"] = name
+                if "logicalStatus" in f_copy and "logical_status" not in f_copy:
+                    f_copy["logical_status"] = f_copy.pop("logicalStatus")
+                catalog.flows[name] = FlowDefinition.model_validate(f_copy)
         raw_tasks = raw.get("tasks", {})
         for name, t_data in raw_tasks.items():
             if isinstance(t_data, dict):
-                t_data["name"] = name
-                catalog.tasks[name] = TaskDefinition.model_validate(t_data)
+                t_copy = dict(t_data)
+                t_copy["name"] = name
+                if "logicalStatus" in t_copy and "logical_status" not in t_copy:
+                    t_copy["logical_status"] = t_copy.pop("logicalStatus")
+                if "artifactRequired" in t_copy and "artifact_required" not in t_copy:
+                    t_copy["artifact_required"] = t_copy.pop("artifactRequired")
+                if "promptTemplate" in t_copy and "prompt_template" not in t_copy:
+                    t_copy["prompt_template"] = t_copy.pop("promptTemplate")
+                if "trackerStateMap" in t_copy and "tracker_state_map" not in t_copy:
+                    t_copy["tracker_state_map"] = t_copy.pop("trackerStateMap")
+                catalog.tasks[name] = TaskDefinition.model_validate(t_copy)
         return catalog
 
     def load_flow_catalog(self) -> FlowCatalog:
@@ -424,6 +704,15 @@ class Storage:
         index.flows = updated_flows
         self.save_flows_index(index)
 
+    def find_flows_for_item(self, item_slug: str) -> List[FlowInstance]:
+        result: List[FlowInstance] = []
+        index = self.load_flows_index()
+        for summary in index.flows:
+            inst = self.load_flow_instance(summary.id)
+            if inst and any(t.slug == item_slug for t in inst.tasks):
+                result.append(inst)
+        return result
+
     def evaluate_and_update_flow_status(
         self, flow_id: str, visited: Optional[set[str]] = None
     ) -> FlowInstance:
@@ -502,4 +791,3 @@ class Storage:
             inst = self.load_flow_instance(summary.id)
             if inst and any(t.slug == item_slug for t in inst.tasks):
                 self.evaluate_and_update_flow_status(inst.id, visited=set())
-

@@ -1,29 +1,42 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from twerk.actions import (
+    compute_next_actions,
+    execute_item_action,
+    should_auto_sync_tracker,
+    sync_transition_to_tracker,
+)
 from twerk.flow_models import FlowInstance
 from twerk.flow_sync import sync_flow_from_tracker
 from twerk.guide import SKILL_GUIDE_TEXT
-from twerk.models import TrackerConfig, TransitionRecord, WorkItemDetail, normalize_state, utc_now_iso
+from twerk.models import (
+    ProjectConfig,
+    TrackerConfig,
+    TransitionRecord,
+    WorkItemDetail,
+    normalize_state,
+    utc_now_iso,
+)
 from twerk.storage import Storage
+from twerk.work import build_work_prompt, cleanup_worktree, prepare_worktree
 from twerk.youtrack import extract_issue_info, fetch_issue_data, find_instance_url
 
 app = typer.Typer(
     name="twerk",
-    help="Work item & task tracking CLI for developer and AI agent workflows.",
+    help="Work item, Kanban & Flow tracking CLI for developer and AI agent workflows.",
     no_args_is_help=True,
 )
 item_app = typer.Typer(
     name="item",
-    help="Manage work items (add, transition, list, show, find, iterate).",
+    help="Manage work items (add, ensure, transition, act, list, show, find, iterate).",
     no_args_is_help=True,
 )
 tracker_app = typer.Typer(
@@ -31,9 +44,19 @@ tracker_app = typer.Typer(
     help="Configure and manage issue trackers (add, list, show, remove).",
     no_args_is_help=True,
 )
+project_app = typer.Typer(
+    name="project",
+    help="Configure multi-project settings (add, list, show, remove).",
+    no_args_is_help=True,
+)
 flow_app = typer.Typer(
     name="flow",
     help="Manage workflow hierarchies and sync from issue trackers (sync, list, show, check, register).",
+    no_args_is_help=True,
+)
+work_app = typer.Typer(
+    name="work",
+    help="Generate agent prompts and manage optional git worktrees (prompt, prepare, cleanup, list).",
     no_args_is_help=True,
 )
 skill_app = typer.Typer(
@@ -44,7 +67,9 @@ skill_app = typer.Typer(
 
 app.add_typer(item_app, name="item")
 app.add_typer(tracker_app, name="tracker")
+app.add_typer(project_app, name="project")
 app.add_typer(flow_app, name="flow")
+app.add_typer(work_app, name="work")
 app.add_typer(skill_app, name="skill")
 
 console = Console()
@@ -55,9 +80,20 @@ def _get_storage(twerk_dir: Optional[Path]) -> Storage:
     return Storage(root_dir=twerk_dir)
 
 
+def _item_json_payload(item: WorkItemDetail, storage: Storage, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = item.model_dump(mode="json")
+    artifacts_info = storage.get_item_artifacts_info(item.slug)
+    next_actions = compute_next_actions(item, storage)
+    payload["artifacts_detail"] = [a.model_dump(mode="json") for a in artifacts_info]
+    payload["next_actions"] = [a.model_dump(mode="json") for a in next_actions]
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -> None:
     if as_json:
-        console.print_json(data=item.model_dump(mode="json"))
+        console.print_json(data=_item_json_payload(item, storage))
         return
 
     info = f"""[bold]Slug:[/bold] {item.slug}
@@ -78,11 +114,11 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
 """
     console.print(Panel(info, title=f"Work Item: {item.slug}", expand=False))
 
-    if item.artifacts:
+    artifacts_info = storage.get_item_artifacts_info(item.slug)
+    if artifacts_info:
         console.print("\n[bold]Artifacts / Logs:[/bold]")
-        for art in item.artifacts:
-            art_file = storage.item_dir_path(item.slug) / art
-            console.print(f"  • {art} ([dim]{art_file}[/dim])")
+        for art in artifacts_info:
+            console.print(f"  • {art.name} [{art.kind}] ([dim]{art.path}[/dim])")
 
     if item.transitions:
         console.print("\n[bold]Transition History:[/bold]")
@@ -112,6 +148,25 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
             )
         console.print(trans_table)
 
+    next_actions = compute_next_actions(item, storage)
+    if next_actions:
+        console.print("\n[bold]Available Actions (next_actions):[/bold]")
+        for act in next_actions:
+            req = f" [dim](wymagany artefakt: {act.artifact_required})[/dim]" if act.artifact_required else ""
+            console.print(f"  • [cyan]{act.id}[/cyan] — {act.label}: [dim]{act.command}[/dim]{req}")
+
+
+def _parse_key_value_pairs(pairs: Optional[List[str]]) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    if not pairs:
+        return result
+    for entry in pairs:
+        if "=" not in entry:
+            raise ValueError(f"Nieprawidłowy format mapowania '{entry}'. Użyj formatu klucz=wartość.")
+        k, v = entry.split("=", 1)
+        result[normalize_state(k)] = v.strip()
+    return result
+
 
 # ==========================================
 # ITEM COMMANDS
@@ -138,6 +193,7 @@ def item_add(
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Register a new work item."""
     storage = _get_storage(twerk_dir)
@@ -147,9 +203,7 @@ def item_add(
         raise typer.Exit(code=1)
 
     title_text = " ".join(description).strip() if description else ""
-
-    # Check tracker config if registered
-    tracker_config = storage.get_tracker(tracker) if tracker else None
+    item_desc: Optional[str] = None
 
     # If title or details missing, attempt enrichment from tracker (e.g. YouTrack)
     if key and (not title_text or not type_):
@@ -160,6 +214,8 @@ def item_add(
                 title_text = info["summary"]
             if not type_ and info.get("type"):
                 type_ = info["type"]
+            if info.get("description"):
+                item_desc = info["description"]
 
     if not title_text:
         title_text = slug
@@ -172,6 +228,7 @@ def item_add(
         key=key,
         type=type_,
         state=norm_state,
+        description=item_desc,
         created_at=utc_now_iso(),
         updated_at=utc_now_iso(),
         transitions=[
@@ -186,11 +243,107 @@ def item_add(
     )
 
     storage.save_item(item)
+    if as_json:
+        console.print_json(data=_item_json_payload(item, storage))
+        return
+
     console.print(f"[green]✓[/green] Added work item [bold cyan]{slug}[/bold cyan] (state: [yellow]{norm_state}[/yellow])")
     console.print(f"  Title: {title_text}")
     if key:
         console.print(f"  Key: {key} ({tracker or 'default'})")
     console.print(f"  Saved to: [dim]{storage.item_yaml_path(slug)}[/dim]")
+
+
+@item_app.command("ensure")
+def item_ensure(
+    description: Optional[List[str]] = typer.Argument(
+        None, help="Optional description/title if creating a new item"
+    ),
+    slug: Optional[str] = typer.Option(
+        None, "--slug", help="Optional explicit slug"
+    ),
+    tracker: Optional[str] = typer.Option(
+        None, "--tracker", "-t", help="Tracker name/profile (e.g. atlfin)"
+    ),
+    key: Optional[str] = typer.Option(
+        None, "--key", "-k", help="Issue key in tracker (e.g. KGD-180)"
+    ),
+    type_: Optional[str] = typer.Option(
+        None, "--type", help="Work item type (e.g. bug, code, testScenario)"
+    ),
+    state: str = typer.Option(
+        "to_do", "--state", "-s", help="Initial state when creating a new item (default: to_do)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Idempotently find an existing work item (latest iteration) or create a new one."""
+    if not slug and not key:
+        err_console.print("[red]Błąd:[/red] Podaj --key lub --slug dla komendy ensure.")
+        raise typer.Exit(code=1)
+
+    storage = _get_storage(twerk_dir)
+
+    # Check if already exists before hitting tracker API
+    existing: Optional[WorkItemDetail] = None
+    if slug and storage.item_exists(slug):
+        existing = storage.load_item(slug)
+    elif key:
+        existing = storage.find_item_by_key(key=key, tracker=tracker)
+
+    if existing:
+        if as_json:
+            console.print_json(data=_item_json_payload(existing, storage, extra={"created": False}))
+            return
+        console.print(
+            f"[green]✓[/green] Znaleziono istniejący work item [bold cyan]{existing.slug}[/bold cyan] "
+            f"(iteracja: {existing.iteration}, stan: [yellow]{existing.state}[/yellow])"
+        )
+        return
+
+    title_text = " ".join(description).strip() if description else ""
+    item_desc: Optional[str] = None
+    resolved_type = type_
+
+    if key and (not title_text or not resolved_type):
+        issue_data = fetch_issue_data(key=key, tracker=tracker)
+        if issue_data:
+            info = extract_issue_info(issue_data)
+            if not title_text and info.get("summary"):
+                title_text = info["summary"]
+            if not resolved_type and info.get("type"):
+                resolved_type = info["type"]
+            if info.get("description"):
+                item_desc = info["description"]
+
+    try:
+        item, created = storage.ensure_item(
+            slug=slug,
+            key=key,
+            tracker=tracker,
+            type_=resolved_type,
+            title=title_text or None,
+            description=item_desc,
+            state=state,
+        )
+    except ValueError as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=_item_json_payload(item, storage, extra={"created": created}))
+        return
+
+    verb = "Utworzono" if created else "Znaleziono"
+    console.print(
+        f"[green]✓[/green] {verb} work item [bold cyan]{item.slug}[/bold cyan] "
+        f"(stan: [yellow]{item.state}[/yellow])"
+    )
+    console.print(f"  Tytuł: {item.title}")
+    if item.key:
+        console.print(f"  Klucz: {item.key} ({item.tracker or 'default'})")
 
 
 @item_app.command("transition")
@@ -209,9 +362,16 @@ def item_transition(
     notes: Optional[str] = typer.Option(
         None, "--notes", "-n", help="Optional transition notes"
     ),
+    sync_tracker: bool = typer.Option(
+        False, "--sync-tracker", help="Synchronize mapped state (and optional comment) to the tracker CLI"
+    ),
+    comment: Optional[str] = typer.Option(
+        None, "--comment", help="Optional custom comment posted to tracker when syncing"
+    ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Transition a work item to a new state in Kanban workflow."""
     storage = _get_storage(twerk_dir)
@@ -233,6 +393,25 @@ def item_transition(
         err_console.print(f"[red]Błąd:[/red] {e}")
         raise typer.Exit(code=1)
 
+    tracker_sync_info = None
+    if sync_tracker or should_auto_sync_tracker(updated_item, storage):
+        art_name = Path(artifact).name if artifact else None
+        tracker_sync_info = sync_transition_to_tracker(
+            item=updated_item,
+            kanban_state=updated_item.state,
+            storage=storage,
+            artifact_name=art_name,
+            reason=reason,
+            notes=notes,
+            comment=comment,
+        )
+
+    if as_json:
+        console.print_json(
+            data=_item_json_payload(updated_item, storage, extra={"tracker_sync": tracker_sync_info})
+        )
+        return
+
     console.print(f"[green]✓[/green] Transitioned [bold cyan]{slug}[/bold cyan] to [bold yellow]{updated_item.state}[/bold yellow]")
     if updated_item.state == "blocked":
         if reason:
@@ -242,6 +421,82 @@ def item_transition(
     if artifact:
         saved_artifact = storage.item_dir_path(slug) / Path(artifact).name
         console.print(f"  Archived artifact: [dim]{saved_artifact}[/dim]")
+    if tracker_sync_info:
+        status_icon = "[green]✓[/green]" if tracker_sync_info.get("synced") else "[yellow]![/yellow]"
+        console.print(f"  Tracker sync: {status_icon} {tracker_sync_info.get('message')}")
+
+
+@item_app.command("act")
+def item_act(
+    slug: str = typer.Argument(..., help="Slug of the work item"),
+    action_id: str = typer.Argument(..., help="Action ID from next_actions (e.g. start, complete, accept, reject, notabug, iterate)"),
+    artifact: Optional[Path] = typer.Argument(
+        None, help="Optional path to artifact/log file to attach"
+    ),
+    reason: Optional[str] = typer.Option(
+        None, "--reason", "-r", help="Reason (for block, reject, or notabug)"
+    ),
+    blocked_by: Optional[List[str]] = typer.Option(
+        None, "--blocked-by", "-b", help="Blocking work item slug(s)"
+    ),
+    notes: Optional[str] = typer.Option(
+        None, "--notes", "-n", help="Optional notes"
+    ),
+    sync_tracker: bool = typer.Option(
+        False, "--sync-tracker", help="Synchronize mapped state to tracker CLI"
+    ),
+    comment: Optional[str] = typer.Option(
+        None, "--comment", help="Optional custom comment posted to tracker when syncing"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Execute a declarative action from next_actions for a work item."""
+    storage = _get_storage(twerk_dir)
+    try:
+        res = execute_item_action(
+            slug=slug,
+            action_id=action_id,
+            storage=storage,
+            artifact_path=artifact,
+            reason=reason,
+            blocked_by=blocked_by,
+            notes=notes,
+            sync_tracker=sync_tracker,
+            comment=comment,
+        )
+    except (KeyError, ValueError, FileNotFoundError) as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    item = res["item"]
+    created_items = res["created_items"]
+    tracker_sync_info = res["tracker_sync"]
+
+    if as_json:
+        payload = {
+            "action": res["action"],
+            "item": _item_json_payload(item, storage),
+            "created_items": [_item_json_payload(c, storage) for c in created_items],
+            "tracker_sync": tracker_sync_info,
+        }
+        console.print_json(data=payload)
+        return
+
+    console.print(
+        f"[green]✓[/green] Wykonano akcję [bold magenta]{action_id}[/bold magenta] na "
+        f"[bold cyan]{item.slug}[/bold cyan] (stan: [yellow]{item.state}[/yellow])"
+    )
+    for created in created_items:
+        console.print(
+            f"  Utworzono powiązane zadanie: [bold cyan]{created.slug}[/bold cyan] "
+            f"(typ: {created.type or '-'}, iteracja: {created.iteration}, stan: [yellow]{created.state}[/yellow])"
+        )
+    if tracker_sync_info:
+        status_icon = "[green]✓[/green]" if tracker_sync_info.get("synced") else "[yellow]![/yellow]"
+        console.print(f"  Tracker sync: {status_icon} {tracker_sync_info.get('message')}")
 
 
 @item_app.command("iterate")
@@ -256,6 +511,7 @@ def item_iterate(
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
     """Create a new iteration for a work item (e.g. after review rejection or bug follow-up)."""
     storage = _get_storage(twerk_dir)
@@ -264,6 +520,10 @@ def item_iterate(
         raise typer.Exit(code=1)
 
     new_item = storage.create_iteration(slug=slug, title=title, notes=notes)
+    if as_json:
+        console.print_json(data=_item_json_payload(new_item, storage))
+        return
+
     console.print(
         f"[green]✓[/green] Utworzono kolejną iterację zadania: [bold cyan]{new_item.slug}[/bold cyan] "
         f"(iteracja: [yellow]{new_item.iteration}[/yellow], stan: [yellow]{new_item.state}[/yellow])"
@@ -278,6 +538,12 @@ def item_list(
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
+    with_artifacts: bool = typer.Option(
+        False, "--with-artifacts", help="Include full artifacts metadata with absolute paths"
+    ),
+    with_actions: bool = typer.Option(
+        False, "--with-actions", help="Include declarative next_actions for each item"
+    ),
     as_json: bool = typer.Option(
         False, "--json", help="Output as JSON"
     ),
@@ -287,7 +553,22 @@ def item_list(
     index = storage.load_index()
 
     if as_json:
-        console.print_json(data=index.model_dump(mode="json"))
+        if not with_artifacts and not with_actions:
+            console.print_json(data=index.model_dump(mode="json"))
+            return
+
+        enriched_items: List[Dict[str, Any]] = []
+        for summary in index.items:
+            entry = summary.model_dump(mode="json")
+            if with_artifacts:
+                arts = storage.get_item_artifacts_info(summary.slug)
+                entry["artifacts"] = [a.model_dump(mode="json") for a in arts]
+            if with_actions:
+                detail = storage.load_item(summary.slug)
+                acts = compute_next_actions(detail, storage) if detail else []
+                entry["next_actions"] = [a.model_dump(mode="json") for a in acts]
+            enriched_items.append(entry)
+        console.print_json(data={"items": enriched_items})
         return
 
     if not index.items:
@@ -300,17 +581,23 @@ def item_list(
     table.add_column("Type", style="green")
     table.add_column("Key", style="blue")
     table.add_column("Title")
+    if with_artifacts:
+        table.add_column("Artifacts", style="dim")
     table.add_column("Updated", style="dim")
 
     for it in index.items:
-        table.add_row(
+        row = [
             it.slug,
             it.state,
             it.type or "-",
             f"{it.key} ({it.tracker})" if it.key and it.tracker else (it.key or "-"),
             it.title,
-            it.updated_at[:19] if it.updated_at else "-",
-        )
+        ]
+        if with_artifacts:
+            arts = storage.get_item_artifacts_info(it.slug)
+            row.append(", ".join(a.name for a in arts) if arts else "-")
+        row.append(it.updated_at[:19] if it.updated_at else "-")
+        table.add_row(*row)
 
     console.print(table)
 
@@ -392,6 +679,12 @@ def tracker_add(
     token: Optional[str] = typer.Option(
         None, "--token", help="API token / access token"
     ),
+    state_map: Optional[List[str]] = typer.Option(
+        None, "--state-map", help="Kanban-to-tracker state mapping (repeatable, e.g. done=Fixed)"
+    ),
+    auto_sync: bool = typer.Option(
+        False, "--auto-sync/--no-auto-sync", help="Automatically sync transitions to tracker (default: off)"
+    ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
@@ -402,12 +695,20 @@ def tracker_add(
     if not resolved_url and type_.lower() == "youtrack":
         resolved_url = find_instance_url(name)
 
+    try:
+        parsed_map = _parse_key_value_pairs(state_map)
+    except ValueError as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
     tracker = TrackerConfig(
         name=name,
         type=type_.lower(),
         url=resolved_url,
         project=project,
         token=token,
+        state_map=parsed_map,
+        auto_sync=auto_sync,
         created_at=utc_now_iso(),
         updated_at=utc_now_iso(),
     )
@@ -420,6 +721,9 @@ def tracker_add(
         console.print(f"  URL: {resolved_url}")
     if project:
         console.print(f"  Domyślny projekt: {project}")
+    if parsed_map:
+        console.print(f"  Mapowanie stanów: {parsed_map}")
+    console.print(f"  Auto-sync: {'Tak' if auto_sync else 'Nie'}")
     console.print(f"  Zapisano do: [dim]{storage.trackers_path}[/dim]")
 
 
@@ -491,6 +795,8 @@ def tracker_show(
 [bold]Typ:[/bold] {tracker.type}
 [bold]URL:[/bold] {tracker.url or '-'}
 [bold]Domyślny projekt:[/bold] {tracker.project or '-'}
+[bold]Auto-sync:[/bold] {'Tak' if tracker.auto_sync else 'Nie'}
+[bold]Mapowanie stanów:[/bold] {tracker.state_map or '(domyślne)'}
 [bold]Token skonfigurowany:[/bold] {'Tak' if tracker.token else 'Nie'}
 [bold]Utworzono:[/bold] {tracker.created_at}
 [bold]Zaktualizowano:[/bold] {tracker.updated_at}
@@ -515,6 +821,156 @@ def tracker_remove(
         err_console.print(
             f"[red]Błąd:[/red] Tracker '[bold]{name}[/bold]' nie istnieje w {storage.root}."
         )
+        raise typer.Exit(code=1)
+
+
+# ==========================================
+# PROJECT COMMANDS (multi-project config)
+# ==========================================
+
+@project_app.command("add")
+def project_add(
+    name: str = typer.Argument(..., help="Project identifier (e.g. KGD)"),
+    repo: Optional[Path] = typer.Option(
+        None, "--repo", "-r", help="Path to git repository for this project"
+    ),
+    tracker: Optional[str] = typer.Option(
+        None, "--tracker", "-t", help="Default tracker profile name (e.g. atlfin)"
+    ),
+    flowdef: Optional[Path] = typer.Option(
+        None, "--flowdef", "-f", help="Path to flowdef.yaml (also registers it automatically)"
+    ),
+    base_branch: str = typer.Option(
+        "main", "--base-branch", help="Default base branch for worktrees"
+    ),
+    branch_template: str = typer.Option(
+        "twerk/{type}/{slug}", "--branch-template", help="Branch template for worktrees"
+    ),
+    worktree_dir: str = typer.Option(
+        "/tmp/twerk-worktrees", "--worktree-dir", help="Default directory for git worktrees"
+    ),
+    env_instructions: Optional[str] = typer.Option(
+        None, "--env-instructions", help="Environment/test instructions injected into agent prompts"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Register or update a project configuration in the twerk workspace."""
+    storage = _get_storage(twerk_dir)
+    resolved_repo = str(repo.resolve()) if repo else None
+    resolved_flowdef = str(flowdef.resolve()) if flowdef else None
+
+    if flowdef:
+        try:
+            storage.register_flow_file(flowdef)
+        except Exception as e:
+            err_console.print(f"[red]Błąd rejestracji flowdef:[/red] {e}")
+            raise typer.Exit(code=1)
+
+    proj = ProjectConfig(
+        name=name,
+        repo_path=resolved_repo,
+        tracker=tracker,
+        flowdef=resolved_flowdef,
+        base_branch=base_branch,
+        branch_template=branch_template,
+        default_worktree_dir=worktree_dir,
+        env_instructions=env_instructions,
+        created_at=utc_now_iso(),
+        updated_at=utc_now_iso(),
+    )
+    storage.save_project(proj)
+
+    if as_json:
+        console.print_json(data=proj.model_dump(mode="json"))
+        return
+
+    console.print(f"[green]✓[/green] Zarejestrowano projekt [bold cyan]{name}[/bold cyan]")
+    if resolved_repo:
+        console.print(f"  Repozytorium: {resolved_repo}")
+    if tracker:
+        console.print(f"  Tracker: {tracker}")
+    if resolved_flowdef:
+        console.print(f"  Flowdef: {resolved_flowdef}")
+    console.print(f"  Zapisano do: [dim]{storage.projects_path}[/dim]")
+
+
+@project_app.command("list")
+def project_list(
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """List configured projects."""
+    storage = _get_storage(twerk_dir)
+    data = storage.load_projects()
+
+    if as_json:
+        console.print_json(data=data.model_dump(mode="json"))
+        return
+
+    if not data.projects:
+        console.print(f"[yellow]Brak skonfigurowanych projektów w {storage.root}.[/yellow]")
+        return
+
+    table = Table(title=f"Projekty ({storage.root})", show_header=True, header_style="bold magenta")
+    table.add_column("Nazwa", style="cyan")
+    table.add_column("Tracker", style="yellow")
+    table.add_column("Repozytorium", style="blue")
+    table.add_column("Gałąź bazowa", style="green")
+
+    for p in data.projects:
+        table.add_row(p.name, p.tracker or "-", p.repo_path or "-", p.base_branch)
+
+    console.print(table)
+
+
+@project_app.command("show")
+def project_show(
+    name: str = typer.Argument(..., help="Project identifier"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Show details of a configured project."""
+    storage = _get_storage(twerk_dir)
+    proj = storage.get_project(name)
+    if not proj:
+        err_console.print(f"[red]Błąd:[/red] Projekt '[bold]{name}[/bold]' nie istnieje w {storage.root}.")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=proj.model_dump(mode="json"))
+        return
+
+    info = f"""[bold]Nazwa:[/bold] {proj.name}
+[bold]Repozytorium:[/bold] {proj.repo_path or '-'}
+[bold]Tracker:[/bold] {proj.tracker or '-'}
+[bold]Flowdef:[/bold] {proj.flowdef or '-'}
+[bold]Gałąź bazowa:[/bold] {proj.base_branch}
+[bold]Szablon gałęzi:[/bold] {proj.branch_template}
+[bold]Katalog worktree:[/bold] {proj.default_worktree_dir}
+"""
+    console.print(Panel(info, title=f"Projekt: {proj.name}", expand=False))
+
+
+@project_app.command("remove")
+def project_remove(
+    name: str = typer.Argument(..., help="Project identifier to remove"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+) -> None:
+    """Remove a configured project."""
+    storage = _get_storage(twerk_dir)
+    if storage.remove_project(name):
+        console.print(f"[green]✓[/green] Usunięto projekt [bold cyan]{name}[/bold cyan].")
+    else:
+        err_console.print(f"[red]Błąd:[/red] Projekt '[bold]{name}[/bold]' nie istnieje w {storage.root}.")
         raise typer.Exit(code=1)
 
 
@@ -723,6 +1179,147 @@ def flow_register(
     console.print(f"  Zdefiniowane flowy: {', '.join(catalog.flows.keys())}")
     console.print(f"  Zdefiniowane typy zadań: {', '.join(catalog.tasks.keys())}")
 
+
+# ==========================================
+# WORK COMMANDS (prompts & optional git worktrees)
+# ==========================================
+
+@work_app.command("prompt")
+def work_prompt(
+    slug: str = typer.Argument(..., help="Slug of the work item"),
+    fetch_tracker: bool = typer.Option(
+        False, "--fetch-tracker", help="Refresh description from tracker CLI if available"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Build a ready-to-use AI agent prompt based on flowdef TaskDefinition, Flow context, and artifacts."""
+    storage = _get_storage(twerk_dir)
+    try:
+        payload = build_work_prompt(slug=slug, storage=storage, fetch_tracker=fetch_tracker)
+    except KeyError as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=payload)
+        return
+
+    console.print(payload["prompt"])
+
+
+@work_app.command("prepare")
+def work_prepare(
+    slug: str = typer.Argument(..., help="Slug of the work item"),
+    repo: Optional[Path] = typer.Option(
+        None, "--repo", "-r", help="Git repository path (overrides project config)"
+    ),
+    worktree_dir: Optional[Path] = typer.Option(
+        None, "--worktree-dir", help="Base directory for worktrees (default: /tmp/twerk-worktrees)"
+    ),
+    base_branch: Optional[str] = typer.Option(
+        None, "--base-branch", help="Base git branch (overrides project config)"
+    ),
+    branch: Optional[str] = typer.Option(
+        None, "--branch", help="Explicit branch name for the worktree"
+    ),
+    fetch_tracker: bool = typer.Option(
+        False, "--fetch-tracker", help="Refresh description from tracker CLI"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Optionally prepare an isolated git worktree and build the agent prompt for a work item."""
+    storage = _get_storage(twerk_dir)
+    try:
+        payload = prepare_worktree(
+            slug=slug,
+            storage=storage,
+            repo_path=repo,
+            worktree_dir=worktree_dir,
+            base_branch=base_branch,
+            branch=branch,
+            fetch_tracker=fetch_tracker,
+        )
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError) as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=payload)
+        return
+
+    verb = "Użyto istniejącego" if payload.get("reused") else "Przygotowano"
+    console.print(f"[green]✓[/green] {verb} worktree dla [bold cyan]{slug}[/bold cyan]")
+    console.print(f"  Ścieżka: {payload['worktree_path']}")
+    console.print(f"  Gałąź: {payload['branch']}")
+    console.print(f"  Typ zadania: {payload['task_type']}")
+
+
+@work_app.command("cleanup")
+def work_cleanup(
+    slug: str = typer.Argument(..., help="Slug of the work item whose worktree should be removed"),
+    force: bool = typer.Option(False, "--force", "-f", help="Force removal even with uncommitted changes"),
+    delete_branch: bool = typer.Option(False, "--delete-branch", help="Also delete the worktree branch"),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Remove an isolated git worktree session."""
+    storage = _get_storage(twerk_dir)
+    try:
+        payload = cleanup_worktree(
+            slug=slug,
+            storage=storage,
+            force=force,
+            delete_branch=delete_branch,
+        )
+    except (KeyError, RuntimeError) as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=payload)
+        return
+
+    console.print(f"[green]✓[/green] Wyczyszczono worktree dla [bold cyan]{slug}[/bold cyan]")
+    console.print(f"  Usunięta ścieżka: [dim]{payload['worktree_path']}[/dim]")
+
+
+@work_app.command("list")
+def work_list(
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """List active tracked git worktree sessions."""
+    storage = _get_storage(twerk_dir)
+    data = storage.load_workspaces()
+
+    if as_json:
+        console.print_json(data=data.model_dump(mode="json"))
+        return
+
+    if not data.workspaces:
+        console.print(f"[yellow]Brak aktywnych sesji worktree w {storage.root}.[/yellow]")
+        return
+
+    table = Table(title=f"Aktywne Worktrees ({storage.root})", show_header=True, header_style="bold magenta")
+    table.add_column("Slug", style="cyan")
+    table.add_column("Projekt", style="green")
+    table.add_column("Gałąź", style="yellow")
+    table.add_column("Ścieżka", style="blue")
+
+    for ws in data.workspaces:
+        table.add_row(ws.slug, ws.project or "-", ws.branch, ws.worktree_path)
+
+    console.print(table)
 
 
 # ==========================================

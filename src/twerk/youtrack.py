@@ -3,7 +3,15 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
+
+
+DEFAULT_YOUTRACK_STATE_MAP: Dict[str, str] = {
+    "to_do": "Open",
+    "in_progress": "In Progress",
+    "done": "Fixed",
+    "blocked": "To be discussed",
+}
 
 
 def is_youtrack_available() -> bool:
@@ -14,7 +22,7 @@ def fetch_issue_data(key: str, tracker: Optional[str] = None) -> Optional[Dict[s
     if not is_youtrack_available():
         return None
 
-    cmd = ["youtrack", "issue", "get", key, "-j"]
+    cmd = ["youtrack", "issue", "view", key, "-j"]
     if tracker:
         cmd.extend(["-s", tracker])
 
@@ -23,7 +31,7 @@ def fetch_issue_data(key: str, tracker: Optional[str] = None) -> Optional[Dict[s
         data = json.loads(res.stdout)
         return data
     except Exception:
-        # Fallback to raw API if standard get failed or needs customFields
+        # Fallback to raw API if standard view failed or needs customFields
         try:
             raw_path = f"/api/issues/{key}?fields=idReadable,summary,description,customFields(name,value(name))"
             raw_cmd = ["youtrack", "raw", raw_path]
@@ -54,6 +62,53 @@ def fetch_issue_links(key: str, tracker: Optional[str] = None) -> List[Dict[str,
         return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def update_issue_state(
+    key: str, target_state: str, tracker: Optional[str] = None
+) -> Tuple[bool, str]:
+    """Updates an issue's State field in YouTrack via the youtrack CLI."""
+    if not is_youtrack_available():
+        return False, "Narzędzie 'youtrack' CLI nie jest dostępne w PATH."
+
+    cmd = ["youtrack", "issue", "field", "set", key, "State", target_state]
+    if tracker:
+        cmd.extend(["-s", tracker])
+
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return True, f"Zaktualizowano stan {key} w YouTrack na '{target_state}'."
+    except subprocess.CalledProcessError as first_err:
+        # Fallback to youtrack issue command
+        query = f"State {{{target_state}}}" if " " in target_state else f"State {target_state}"
+        fallback_cmd = ["youtrack", "issue", "command", key, query]
+        if tracker:
+            fallback_cmd.extend(["-s", tracker])
+        try:
+            subprocess.run(fallback_cmd, capture_output=True, text=True, check=True)
+            return True, f"Zaktualizowano stan {key} w YouTrack na '{target_state}'."
+        except subprocess.CalledProcessError as second_err:
+            err_msg = (second_err.stderr or first_err.stderr or str(second_err)).strip()
+            return False, f"Nie udało się zaktualizować stanu {key} w YouTrack: {err_msg}"
+
+
+def add_issue_comment(
+    key: str, text: str, tracker: Optional[str] = None
+) -> Tuple[bool, str]:
+    """Adds a comment to an issue in YouTrack via the youtrack CLI."""
+    if not is_youtrack_available():
+        return False, "Narzędzie 'youtrack' CLI nie jest dostępne w PATH."
+
+    cmd = ["youtrack", "issue", "comment", "create", key, "--text", text]
+    if tracker:
+        cmd.extend(["-s", tracker])
+
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return True, f"Dodano komentarz do {key} w YouTrack."
+    except subprocess.CalledProcessError as e:
+        err_msg = (e.stderr or str(e)).strip()
+        return False, f"Nie udało się dodać komentarza do {key} w YouTrack: {err_msg}"
 
 
 def extract_issue_info(data: Dict[str, Any]) -> Dict[str, Optional[str]]:

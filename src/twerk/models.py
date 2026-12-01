@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import List, Optional, Set
+from typing import Dict, List, Optional, Set
 from pydantic import BaseModel, Field
 
 
@@ -26,6 +26,38 @@ def normalize_state(state: str) -> str:
     if s in ("inprogress", "in_progress"):
         return "in_progress"
     return s
+
+
+def infer_artifact_kind(filename: str) -> str:
+    lower = filename.lower()
+    if "confirm" in lower or "repro" in lower:
+        return "confirmation_log"
+    if "test" in lower or "verify" in lower:
+        return "testing_log"
+    if "review" in lower:
+        return "review_log"
+    if "fix" in lower:
+        return "fix_log"
+    if lower.endswith((".md", ".log", ".txt")):
+        return "log"
+    return "other"
+
+
+class ArtifactInfo(BaseModel):
+    name: str
+    path: str
+    exists: bool = True
+    kind: str = "other"
+
+
+class NextAction(BaseModel):
+    id: str
+    label: str
+    command: str
+    target_state: Optional[str] = None
+    artifact_required: Optional[str] = None
+    requires_reason: bool = False
+    creates_item: Optional[str] = None
 
 
 class TransitionRecord(BaseModel):
@@ -95,9 +127,42 @@ class TrackerConfig(BaseModel):
     url: Optional[str] = None
     project: Optional[str] = None
     token: Optional[str] = None
+    state_map: Dict[str, str] = Field(default_factory=dict)
+    auto_sync: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class TrackersData(BaseModel):
     trackers: List[TrackerConfig] = Field(default_factory=list)
+
+
+class ProjectConfig(BaseModel):
+    name: str
+    repo_path: Optional[str] = None
+    tracker: Optional[str] = None
+    flowdef: Optional[str] = None
+    base_branch: str = "main"
+    branch_template: str = "twerk/{type}/{slug}"
+    default_worktree_dir: str = "/tmp/twerk-worktrees"
+    env_instructions: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectsData(BaseModel):
+    projects: List[ProjectConfig] = Field(default_factory=list)
+
+
+class WorktreeSession(BaseModel):
+    slug: str
+    project: Optional[str] = None
+    repo_path: str
+    worktree_path: str
+    branch: str
+    base_branch: str = "main"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class WorkspacesData(BaseModel):
+    workspaces: List[WorktreeSession] = Field(default_factory=list)

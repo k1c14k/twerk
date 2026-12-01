@@ -1,0 +1,469 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from twerk.flow_models import FlowTaskRef, TaskDefinition
+from twerk.models import NextAction, WorkItemDetail, normalize_state
+from twerk.storage import Storage
+from twerk.youtrack import (
+    DEFAULT_YOUTRACK_STATE_MAP,
+    add_issue_comment,
+    update_issue_state,
+)
+
+ROLE_TO_TASK_DEF: Dict[str, str] = {
+    "code": "CodeTask",
+    "task": "CodeTask",
+    "feature": "CodeTask",
+    "bug": "BugTask",
+    "review": "ReviewTask",
+    "testscenario": "TestTask",
+    "test": "TestTask",
+    "feedback": "FeedbackTask",
+}
+
+
+def resolve_task_definition(
+    item: WorkItemDetail, storage: Storage
+) -> Optional[TaskDefinition]:
+    """Resolves the effective TaskDefinition (merging inherited props/rules/maps)."""
+    catalog = storage.load_flow_catalog()
+    if not catalog.tasks:
+        return None
+
+    candidate_names: List[str] = []
+    # Check flow task ref first (most accurate)
+    for flow in storage.find_flows_for_item(item.slug):
+        for tref in flow.tasks:
+            if tref.slug == item.slug and tref.type:
+                candidate_names.append(tref.type)
+
+    if item.type:
+        candidate_names.append(item.type)
+        mapped = ROLE_TO_TASK_DEF.get(item.type.strip().lower())
+        if mapped:
+            candidate_names.append(mapped)
+
+    found_def: Optional[TaskDefinition] = None
+    for name in candidate_names:
+        if name in catalog.tasks:
+            found_def = catalog.tasks[name]
+            break
+        # Case-insensitive fallback
+        for k, v in catalog.tasks.items():
+            if k.lower() == name.lower():
+                found_def = v
+                break
+        if found_def:
+            break
+
+    if not found_def:
+        return None
+
+    # Resolve inheritance chain
+    chain: List[TaskDefinition] = [found_def]
+    seen = {found_def.name}
+    curr = found_def
+    while curr.inherits and curr.inherits not in seen and curr.inherits in catalog.tasks:
+        parent = catalog.tasks[curr.inherits]
+        chain.append(parent)
+        seen.add(parent.name)
+        curr = parent
+
+    if len(chain) == 1:
+        return found_def
+
+    merged_props: Dict[str, str] = {}
+    merged_rules: Dict[str, str] = {}
+    merged_logical: Dict[str, str] = {}
+    merged_state_map: Dict[str, str] = {}
+    artifact_required: Optional[str] = None
+    prompt_template: Optional[str] = None
+
+    for td in reversed(chain):
+        merged_props.update(td.props)
+        merged_rules.update(td.rules)
+        merged_logical.update(td.logical_status)
+        merged_state_map.update(td.tracker_state_map)
+        if td.artifact_required:
+            artifact_required = td.artifact_required
+        if td.prompt_template:
+            prompt_template = td.prompt_template
+
+    return TaskDefinition(
+        name=found_def.name,
+        inherits=found_def.inherits,
+        props=merged_props,
+        rules=merged_rules,
+        logical_status=merged_logical,
+        artifact_required=artifact_required,
+        prompt_template=prompt_template,
+        tracker_state_map=merged_state_map,
+    )
+
+
+def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAction]:
+    """Computes declarative next actions strictly from Kanban state + flowdef TaskDefinition."""
+    state = normalize_state(item.state)
+    slug = item.slug
+    task_def = resolve_task_definition(item, storage)
+
+    rules = task_def.rules if task_def else {}
+    artifact_req = task_def.artifact_required if task_def else None
+    actions: List[NextAction] = []
+
+    if state == "to_do":
+        actions.append(
+            NextAction(
+                id="start",
+                label="Rozpocznij",
+                command=f"twerk item transition {slug} in_progress",
+                target_state="in_progress",
+            )
+        )
+        actions.append(
+            NextAction(
+                id="block",
+                label="Zablokuj",
+                command=f"twerk item transition {slug} blocked --reason '<powód>'",
+                target_state="blocked",
+                requires_reason=True,
+            )
+        )
+        return actions
+
+    if state == "in_progress":
+        has_accept = "accept" in rules
+        has_reject = "reject" in rules
+        has_notabug = "notabug" in rules
+
+        if has_accept:
+            actions.append(
+                NextAction(
+                    id="accept",
+                    label="Zaakceptuj",
+                    command=f"twerk item act {slug} accept",
+                    target_state="done",
+                    artifact_required=artifact_req,
+                )
+            )
+        else:
+            creates = "ReviewTask" if "reviewtask" in rules.get("done", "").lower() else None
+            actions.append(
+                NextAction(
+                    id="complete",
+                    label="Zakończ",
+                    command=f"twerk item transition {slug} done",
+                    target_state="done",
+                    artifact_required=artifact_req,
+                    creates_item=creates,
+                )
+            )
+
+        if has_reject:
+            reject_rule = rules.get("reject", "").lower()
+            if "bugs" in reject_rule:
+                actions.append(
+                    NextAction(
+                        id="reject",
+                        label="Odrzuć (zgłoś błąd)",
+                        command=f"twerk item act {slug} reject --reason '<opis błędu>'",
+                        target_state="blocked",
+                        requires_reason=True,
+                        creates_item="BugTask",
+                    )
+                )
+            else:
+                actions.append(
+                    NextAction(
+                        id="reject",
+                        label="Odrzuć (nowa iteracja)",
+                        command=f"twerk item act {slug} reject --reason '<powód odrzucenia>'",
+                        target_state="done",
+                        requires_reason=True,
+                        creates_item="iteration",
+                    )
+                )
+
+        if has_notabug:
+            actions.append(
+                NextAction(
+                    id="notabug",
+                    label="Nie jest błędem (Not a Bug)",
+                    command=f"twerk item act {slug} notabug --reason '<uzasadnienie>'",
+                    target_state="done",
+                    requires_reason=True,
+                )
+            )
+
+        actions.append(
+            NextAction(
+                id="pause",
+                label="Wstrzymaj (Do zrobienia)",
+                command=f"twerk item transition {slug} to_do",
+                target_state="to_do",
+            )
+        )
+        actions.append(
+            NextAction(
+                id="block",
+                label="Zablokuj",
+                command=f"twerk item transition {slug} blocked --reason '<powód>'",
+                target_state="blocked",
+                requires_reason=True,
+            )
+        )
+        return actions
+
+    if state == "blocked":
+        actions.append(
+            NextAction(
+                id="unblock",
+                label="Odblokuj (W trakcie)",
+                command=f"twerk item transition {slug} in_progress",
+                target_state="in_progress",
+            )
+        )
+        actions.append(
+            NextAction(
+                id="unblock_to_do",
+                label="Odblokuj (Do zrobienia)",
+                command=f"twerk item transition {slug} to_do",
+                target_state="to_do",
+            )
+        )
+        return actions
+
+    if state == "done":
+        # Terminal state: no reverse transition, only new iteration
+        actions.append(
+            NextAction(
+                id="iterate",
+                label="Nowa iteracja",
+                command=f"twerk item iterate {slug}",
+                target_state="to_do",
+                creates_item="iteration",
+            )
+        )
+        return actions
+
+    return actions
+
+
+def resolve_tracker_state(
+    item: WorkItemDetail, kanban_state: str, storage: Storage
+) -> Optional[str]:
+    norm = normalize_state(kanban_state)
+    task_def = resolve_task_definition(item, storage)
+    if task_def and norm in task_def.tracker_state_map:
+        return task_def.tracker_state_map[norm]
+
+    if item.tracker:
+        tracker_cfg = storage.get_tracker(item.tracker)
+        if tracker_cfg and norm in tracker_cfg.state_map:
+            return tracker_cfg.state_map[norm]
+
+    # Sensible default for test tasks
+    if norm == "done" and task_def and task_def.name == "TestTask":
+        return "Verified"
+
+    return DEFAULT_YOUTRACK_STATE_MAP.get(norm)
+
+
+def should_auto_sync_tracker(item: WorkItemDetail, storage: Storage) -> bool:
+    if not item.tracker:
+        return False
+    cfg = storage.get_tracker(item.tracker)
+    return bool(cfg and cfg.auto_sync)
+
+
+def sync_transition_to_tracker(
+    item: WorkItemDetail,
+    kanban_state: str,
+    storage: Storage,
+    artifact_name: Optional[str] = None,
+    reason: Optional[str] = None,
+    notes: Optional[str] = None,
+    comment: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Synchronizes a twerk Kanban state transition (and optional comment) to the configured tracker via CLI."""
+    if not item.key:
+        return {"synced": False, "message": "Zadanie nie posiada przypisanego klucza (--key)."}
+
+    tracker_state = resolve_tracker_state(item, kanban_state, storage)
+    if not tracker_state:
+        return {"synced": False, "message": f"Brak mapowania stanu '{kanban_state}' dla trackera."}
+
+    ok, msg = update_issue_state(
+        key=item.key,
+        target_state=tracker_state,
+        tracker=item.tracker,
+    )
+
+    comment_result = None
+    comment_parts: List[str] = []
+    if comment:
+        comment_parts.append(comment)
+    else:
+        if reason:
+            comment_parts.append(f"Powód: {reason}")
+        if notes:
+            comment_parts.append(f"Notatka: {notes}")
+        if artifact_name:
+            comment_parts.append(f"Artefakt twerk: `{artifact_name}` (slug: `{item.slug}`)")
+
+    if ok and comment_parts:
+        c_ok, c_msg = add_issue_comment(
+            key=item.key,
+            text="\n".join(comment_parts),
+            tracker=item.tracker,
+        )
+        comment_result = {"ok": c_ok, "message": c_msg}
+
+    return {
+        "synced": ok,
+        "tracker": item.tracker,
+        "key": item.key,
+        "tracker_state": tracker_state,
+        "message": msg,
+        "comment": comment_result,
+    }
+
+
+def execute_item_action(
+    slug: str,
+    action_id: str,
+    storage: Storage,
+    *,
+    artifact_path: Optional[Path | str] = None,
+    reason: Optional[str] = None,
+    blocked_by: Optional[List[str]] = None,
+    notes: Optional[str] = None,
+    sync_tracker: bool = False,
+    comment: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Executes a declarative action from compute_next_actions in accordance with Kanban + Flow rules."""
+    item = storage.load_item(slug)
+    if not item:
+        raise KeyError(f"Work item '{slug}' nie istnieje w {storage.root}.")
+
+    available = compute_next_actions(item, storage)
+    action = next((a for a in available if a.id == action_id), None)
+    if not action:
+        valid_ids = ", ".join(a.id for a in available) if available else "brak"
+        raise ValueError(
+            f"Akcja '{action_id}' nie jest dostępna dla '{slug}' w stanie '{item.state}'. "
+            f"Dostępne akcje: {valid_ids}"
+        )
+
+    created_items: List[WorkItemDetail] = []
+    updated_item = item
+
+    if action.id == "iterate":
+        new_iter = storage.create_iteration(slug=slug, notes=notes or reason)
+        created_items.append(new_iter)
+        return {
+            "action": action.id,
+            "item": updated_item,
+            "created_items": created_items,
+            "tracker_sync": None,
+        }
+
+    if action.id == "reject" and action.creates_item == "BugTask":
+        # TestTask rejection -> create BugTask & block TestTask by it
+        bug_title = reason or f"Błąd wykryty podczas testu {item.slug}"
+        bug_item, _ = storage.ensure_item(
+            type_="bug",
+            title=bug_title,
+            tracker=item.tracker,
+            state="to_do",
+        )
+        created_items.append(bug_item)
+
+        # Attach new bug to any flow owning this TestTask
+        for flow in storage.find_flows_for_item(item.slug):
+            if not any(t.slug == bug_item.slug for t in flow.tasks):
+                flow.tasks.append(
+                    FlowTaskRef(
+                        role="bug",
+                        type="BugTask",
+                        slug=bug_item.slug,
+                        key=bug_item.key,
+                        status=bug_item.state,
+                    )
+                )
+                storage.save_flow_instance(flow)
+
+        blockers = list(blocked_by or [])
+        if bug_item.slug not in blockers:
+            blockers.append(bug_item.slug)
+
+        updated_item = storage.transition_item(
+            slug=slug,
+            to_state="blocked",
+            artifact_path=artifact_path,
+            reason=reason or f"Odrzucono w teście, utworzono błąd {bug_item.slug}",
+            blocked_by=blockers,
+            notes=notes,
+        )
+    elif action.id == "reject" and action.creates_item == "iteration":
+        # ReviewTask rejection -> mark review done & iterate linked code task (if found in flow)
+        updated_item = storage.transition_item(
+            slug=slug,
+            to_state="done",
+            artifact_path=artifact_path,
+            notes=f"Rejected: {reason}" if reason else (notes or "Rejected"),
+        )
+        # Try to locate latest code task in same flow to iterate
+        target_code_slug: Optional[str] = None
+        for flow in storage.find_flows_for_item(item.slug):
+            code_refs = [t for t in flow.tasks if t.role == "code" or t.type == "CodeTask"]
+            if code_refs:
+                target_code_slug = code_refs[-1].slug
+                break
+        if target_code_slug:
+            new_iter = storage.create_iteration(
+                slug=target_code_slug,
+                notes=reason or notes or f"Odrzucono w review ({slug})",
+            )
+            created_items.append(new_iter)
+    elif action.id == "notabug":
+        updated_item = storage.transition_item(
+            slug=slug,
+            to_state="done",
+            artifact_path=artifact_path,
+            notes=f"Not a bug: {reason}" if reason else (notes or "Not a bug"),
+        )
+    else:
+        target = action.target_state
+        if not target:
+            raise ValueError(f"Akcja '{action_id}' nie definiuje stanu docelowego.")
+        updated_item = storage.transition_item(
+            slug=slug,
+            to_state=target,
+            artifact_path=artifact_path,
+            reason=reason,
+            blocked_by=blocked_by,
+            notes=notes or (f"Action: {action.id}" if action.id == "accept" else None),
+        )
+
+    tracker_sync_info = None
+    if sync_tracker or should_auto_sync_tracker(updated_item, storage):
+        art_name = Path(artifact_path).name if artifact_path else None
+        tracker_sync_info = sync_transition_to_tracker(
+            item=updated_item,
+            kanban_state=updated_item.state,
+            storage=storage,
+            artifact_name=art_name,
+            reason=reason,
+            notes=notes,
+            comment=comment,
+        )
+
+    return {
+        "action": action.id,
+        "item": updated_item,
+        "created_items": created_items,
+        "tracker_sync": tracker_sync_info,
+    }

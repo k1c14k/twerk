@@ -24,6 +24,10 @@ class TaskDefinition(BaseModel):
     inherits: Optional[str] = None
     props: Dict[str, str] = Field(default_factory=dict)
     rules: Dict[str, str] = Field(default_factory=dict)
+    logical_status: Dict[str, str] = Field(default_factory=dict)
+    artifact_required: Optional[str] = None
+    prompt_template: Optional[str] = None
+    tracker_state_map: Dict[str, str] = Field(default_factory=dict)
 
 
 class FlowCatalog(BaseModel):
