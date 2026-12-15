@@ -17,6 +17,12 @@ from twerk.actions import (
 )
 from twerk.flow_models import FlowInstance
 from twerk.flow_sync import sync_flow_from_tracker
+from twerk.github import (
+    extract_github_issue_info,
+    extract_repo_from_url,
+    fetch_github_issue,
+    resolve_github_repo,
+)
 from twerk.guide import SKILL_GUIDE_TEXT
 from twerk.models import (
     ProjectConfig,
@@ -169,6 +175,25 @@ def _parse_key_value_pairs(pairs: Optional[List[str]]) -> Dict[str, str]:
     return result
 
 
+def _fetch_tracker_issue_info(
+    storage: Storage, key: str, tracker: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    tracker_cfg = storage.get_tracker(tracker) if tracker else None
+    if tracker_cfg and tracker_cfg.type == "github":
+        repo = resolve_github_repo(
+            project=tracker_cfg.project, url=tracker_cfg.url, key=key
+        )
+        data = fetch_github_issue(key=key, repo=repo)
+        if data:
+            return extract_github_issue_info(data)
+        return None
+
+    issue_data = fetch_issue_data(key=key, tracker=tracker)
+    if issue_data:
+        return extract_issue_info(issue_data)
+    return None
+
+
 # ==========================================
 # ITEM COMMANDS
 # ==========================================
@@ -205,18 +230,20 @@ def item_add(
 
     title_text = " ".join(description).strip() if description else ""
     item_desc: Optional[str] = None
+    resolved_key = key
 
-    # If title or details missing, attempt enrichment from tracker (e.g. YouTrack)
+    # If title or details missing, attempt enrichment from tracker (YouTrack / GitHub)
     if key and (not title_text or not type_):
-        issue_data = fetch_issue_data(key=key, tracker=tracker)
-        if issue_data:
-            info = extract_issue_info(issue_data)
+        info = _fetch_tracker_issue_info(storage, key=key, tracker=tracker)
+        if info:
             if not title_text and info.get("summary"):
                 title_text = info["summary"]
             if not type_ and info.get("type"):
                 type_ = info["type"]
             if info.get("description"):
                 item_desc = info["description"]
+            if info.get("key"):
+                resolved_key = info["key"]
 
     if not title_text:
         title_text = slug
@@ -226,7 +253,7 @@ def item_add(
         slug=slug,
         title=title_text,
         tracker=tracker,
-        key=key,
+        key=resolved_key,
         type=type_,
         state=norm_state,
         description=item_desc,
@@ -307,22 +334,24 @@ def item_ensure(
     title_text = " ".join(description).strip() if description else ""
     item_desc: Optional[str] = None
     resolved_type = type_
+    resolved_key = key
 
     if key and (not title_text or not resolved_type):
-        issue_data = fetch_issue_data(key=key, tracker=tracker)
-        if issue_data:
-            info = extract_issue_info(issue_data)
+        info = _fetch_tracker_issue_info(storage, key=key, tracker=tracker)
+        if info:
             if not title_text and info.get("summary"):
                 title_text = info["summary"]
             if not resolved_type and info.get("type"):
                 resolved_type = info["type"]
             if info.get("description"):
                 item_desc = info["description"]
+            if info.get("key"):
+                resolved_key = info["key"]
 
     try:
         item, created = storage.ensure_item(
             slug=slug,
-            key=key,
+            key=resolved_key,
             tracker=tracker,
             type_=resolved_type,
             title=title_text or None,
@@ -757,8 +786,14 @@ def tracker_add(
     """Configure a new issue tracker."""
     storage = _get_storage(twerk_dir)
     resolved_url = url
-    if not resolved_url and type_.lower() == "youtrack":
+    resolved_project = project
+    if type_.lower() == "youtrack" and not resolved_url:
         resolved_url = find_instance_url(name)
+    elif type_.lower() == "github":
+        if resolved_project and "/" in resolved_project and not resolved_url:
+            resolved_url = f"https://github.com/{resolved_project.strip()}"
+        elif resolved_url and not resolved_project:
+            resolved_project = extract_repo_from_url(resolved_url)
 
     try:
         parsed_map = _parse_key_value_pairs(state_map)
@@ -770,7 +805,7 @@ def tracker_add(
         name=name,
         type=type_.lower(),
         url=resolved_url,
-        project=project,
+        project=resolved_project,
         token=token,
         state_map=parsed_map,
         auto_sync=auto_sync,
@@ -784,8 +819,8 @@ def tracker_add(
     )
     if resolved_url:
         console.print(f"  URL: {resolved_url}")
-    if project:
-        console.print(f"  Domyślny projekt: {project}")
+    if resolved_project:
+        console.print(f"  Domyślny projekt: {resolved_project}")
     if parsed_map:
         console.print(f"  Mapowanie stanów: {parsed_map}")
     console.print(f"  Auto-sync: {'Tak' if auto_sync else 'Nie'}")
@@ -1045,16 +1080,17 @@ def project_remove(
 
 @flow_app.command("sync")
 def flow_sync(
-    project: str = typer.Argument(..., help="Project key or identifier (e.g. KGD)"),
-    key: str = typer.Argument(..., help="Issue key to sync flow from (e.g. KGD-15)"),
+    project: str = typer.Argument(..., help="Project key or identifier (e.g. KGD, GOMUD)"),
+    key: str = typer.Argument(..., help="Issue or milestone key to sync flow from (e.g. KGD-15, #6, milestone:3)"),
     tracker: Optional[str] = typer.Option(
-        None, "--tracker", "-t", help="Tracker profile identifier (e.g. atlfin)"
+        None, "--tracker", "-t", help="Tracker profile identifier (e.g. atlfin, gomud)"
     ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
 ) -> None:
-    """Synchronize workflow and child tasks from issue tracker."""
+    """Synchronize workflow and child tasks from issue tracker (YouTrack or GitHub)."""
     storage = _get_storage(twerk_dir)
     try:
         result = sync_flow_from_tracker(
@@ -1070,6 +1106,18 @@ def flow_sync(
     story_flow = result["story_flow"]
     parent_flow = result["parent_flow"]
     task_refs = result["task_refs"]
+    subflows = result.get("subflows") or []
+
+    if as_json:
+        console.print_json(
+            data={
+                "flow": story_flow.model_dump(mode="json"),
+                "parent_flow": parent_flow.model_dump(mode="json") if parent_flow else None,
+                "subflows": [sf.model_dump(mode="json") for sf in subflows],
+                "task_refs": [tr.model_dump(mode="json") for tr in task_refs],
+            }
+        )
+        return
 
     console.print(
         f"[green]✓[/green] Zsynchronizowano flow dla [bold cyan]{key}[/bold cyan] "
@@ -1079,11 +1127,17 @@ def flow_sync(
         console.print(
             f"  Parent Flow: [bold]{parent_flow.id}[/bold] ({parent_flow.flow_def}: {parent_flow.title})"
         )
+    if subflows:
+        console.print(f"  Podprzepływy ({len(subflows)}):")
+        for sf in subflows:
+            console.print(
+                f"    • [cyan]{sf.id}[/cyan] ({sf.flow_def}) [yellow]{sf.logical_status}[/yellow] — {sf.title}"
+            )
 
     console.print(f"  Powiązane zadania ({len(task_refs)}):")
     for tr in task_refs:
         console.print(
-            f"    • [{tr.role}] [cyan]{tr.slug}[/cyan] ({tr.key}) [yellow]{tr.status}[/yellow]"
+            f"    • \\[{tr.role}] [cyan]{tr.slug}[/cyan] ({tr.key}) [yellow]{tr.status}[/yellow]"
         )
 
 
@@ -1166,6 +1220,12 @@ def flow_show(
 """
     if inst.parent_flow_id:
         info += f"[bold]Parent Flow:[/bold] {inst.parent_flow_id}\n"
+    if inst.props.get("url"):
+        info += f"[bold]URL:[/bold] {inst.props['url']}\n"
+    if inst.props.get("milestone"):
+        info += f"[bold]Milestone:[/bold] {inst.props['milestone']}\n"
+    if inst.props.get("labels"):
+        info += f"[bold]Etykiety:[/bold] {inst.props['labels']}\n"
 
     console.print(Panel(info, title=f"Flow: {inst.id}", expand=False))
 

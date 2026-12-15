@@ -36,7 +36,7 @@ SKILL_GUIDE_TEXT = """# Twerk - Work Item & Flow Management CLI for AI Coding Ag
   ```
 
 ### 2. Transitions, Declarative Actions & Tracker Sync
-- **Direct Kanban transition (optional `--sync-tracker` updates YouTrack via CLI):**
+- **Direct Kanban transition (optional `--sync-tracker` updates YouTrack via `youtrack` CLI or GitHub Issues via `gh` CLI):**
   ```bash
   twerk item transition <slug> in_progress [log_file] [--sync-tracker]
   twerk item transition <slug> blocked --reason "Brak środowiska" --blocked-by other-task
@@ -52,10 +52,17 @@ SKILL_GUIDE_TEXT = """# Twerk - Work Item & Flow Management CLI for AI Coding Ag
   twerk item iterate <slug> --notes "Poprawka po review"
   ```
 
-### 3. Workflow Synchronization (`twerk flow`)
-- **Sync flow from YouTrack:**
+### 3. Trackers & Workflow Synchronization (`twerk tracker` & `twerk flow`)
+- **Configure YouTrack or GitHub Issues tracker:**
+  ```bash
+  twerk tracker add atlfin --type youtrack --project KGD
+  twerk tracker add gomud --type github --project k1c14k/gomud
+  ```
+- **Sync flow from YouTrack or GitHub Issues (single issue or milestone):**
   ```bash
   twerk flow sync KGD KGD-15
+  twerk flow sync GOMUD #6
+  twerk flow sync GOMUD milestone:3
   ```
 - **Review & re-evaluate flows:**
   ```bash

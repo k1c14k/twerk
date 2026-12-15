@@ -321,12 +321,20 @@ class Storage:
         """Finds the latest iteration of a work item matching key (and optional tracker/type)."""
         index = self.load_index()
         key_norm = key.strip().lower()
+        key_stripped = key_norm.lstrip("#")
+        is_numeric_key = key_stripped.isdigit()
         tracker_norm = tracker.strip().lower() if tracker else None
         type_norm = type_.strip().lower() if type_ else None
 
         matches: List[WorkItemSummary] = []
         for summary in index.items:
-            if summary.key and summary.key.strip().lower() == key_norm:
+            if not summary.key:
+                continue
+            s_key_norm = summary.key.strip().lower()
+            key_matches = s_key_norm == key_norm or (
+                is_numeric_key and s_key_norm.lstrip("#") == key_stripped
+            )
+            if key_matches:
                 if tracker_norm is not None:
                     if not summary.tracker or summary.tracker.strip().lower() != tracker_norm:
                         continue
@@ -386,6 +394,9 @@ class Storage:
             if type_:
                 base_parts.append(type_)
             if key:
+                # For numeric/GitHub-style keys (e.g. '#6' or '6'), include tracker name to avoid collisions across projects
+                if tracker and key.strip().lstrip("#").isdigit():
+                    base_parts.append(tracker)
                 base_parts.append(key)
             elif title:
                 base_parts.append(title[:40])
@@ -748,6 +759,7 @@ class Storage:
         context: Dict[str, List[Dict[str, Any]]] = {
             "tasks": [],
             "stories": [],
+            "subflows": [],
             "bugs": [],
             "feedback": [],
             "code": [],
@@ -767,23 +779,30 @@ class Storage:
                 context[role_key] = []
             context[role_key].append(t_dict)
 
-            # Plural aliases
-            if role_key == "bug" or tref.type == "BugTask":
+            # Plural / role aliases
+            if role_key == "bug" or tref.type.endswith("BugTask"):
                 context["bugs"].append(t_dict)
-            if role_key == "code" or tref.type == "CodeTask":
+            if role_key != "code" and tref.type.endswith("CodeTask"):
                 context["code"].append(t_dict)
-            if role_key == "review" or tref.type == "ReviewTask":
+            if role_key != "review" and tref.type.endswith("ReviewTask"):
                 context["review"].append(t_dict)
-            if role_key == "testScenario" or tref.type == "TestTask":
+            if role_key != "testScenario" and tref.type.endswith("TestTask"):
                 context["testScenario"].append(t_dict)
+
+        flow_def = self.get_flow_def(instance.flow_def)
 
         # Update each subflow
         for sub_id in instance.subflows:
             sub = self.load_flow_instance(sub_id)
             if sub:
-                context["stories"].append({"id": sub.id, "status": sub.logical_status, "flow_def": sub.flow_def})
+                s_dict = {"id": sub.id, "status": sub.logical_status, "flow_def": sub.flow_def}
+                context["stories"].append(s_dict)
+                context["subflows"].append(s_dict)
+                if flow_def:
+                    for sf_role, sf_def_name in flow_def.subflows.items():
+                        if sf_def_name == sub.flow_def:
+                            context.setdefault(sf_role, []).append(s_dict)
 
-        flow_def = self.get_flow_def(instance.flow_def)
         if flow_def and flow_def.logical_status:
             new_status = evaluate_logical_status(flow_def.logical_status, context, default_status="to_do")
             instance.logical_status = new_status

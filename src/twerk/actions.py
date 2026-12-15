@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from twerk.flow_models import FlowTaskRef, TaskDefinition
+from twerk.github import (
+    DEFAULT_GITHUB_STATE_MAP,
+    add_github_issue_comment,
+    resolve_github_repo,
+    update_github_issue_state,
+)
 from twerk.models import NextAction, TransitionRecord, WorkItemDetail, normalize_state, utc_now_iso
 from twerk.storage import Storage
 from twerk.youtrack import (
@@ -16,11 +23,25 @@ ROLE_TO_TASK_DEF: Dict[str, str] = {
     "code": "CodeTask",
     "task": "CodeTask",
     "feature": "CodeTask",
+    "improvement": "CodeTask",
     "bug": "BugTask",
     "review": "ReviewTask",
     "testscenario": "TestTask",
     "test": "TestTask",
     "feedback": "FeedbackTask",
+}
+
+TYPE_TO_CANONICAL_ROLE: Dict[str, str] = {
+    "code": "code",
+    "task": "code",
+    "feature": "code",
+    "improvement": "code",
+    "enhancement": "code",
+    "bug": "bug",
+    "review": "review",
+    "testscenario": "testScenario",
+    "test": "testScenario",
+    "feedback": "feedback",
 }
 
 
@@ -39,7 +60,18 @@ def resolve_task_definition(
             if tref.slug == item.slug and tref.type:
                 candidate_names.append(tref.type)
 
+    # Check project-scoped flow definitions before global ROLE_TO_TASK_DEF fallback
     if item.type:
+        project = storage.find_project_for_item(item)
+        if project:
+            type_lower = item.type.strip().lower()
+            canonical_role = TYPE_TO_CANONICAL_ROLE.get(type_lower, item.type.strip())
+            for fdef in catalog.flows.values():
+                if fdef.project and fdef.project.lower() == project.name.lower() and fdef.tasks:
+                    for role_key, tdef_name in fdef.tasks.items():
+                        if role_key.lower() in (type_lower, canonical_role.lower()):
+                            candidate_names.append(tdef_name)
+
         candidate_names.append(item.type)
         mapped = ROLE_TO_TASK_DEF.get(item.type.strip().lower())
         if mapped:
@@ -150,7 +182,9 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
                 )
             )
         else:
-            creates = "ReviewTask" if "reviewtask" in rules.get("done", "").lower() else None
+            done_rule = rules.get("done", "")
+            rev_match = re.search(r"(\w*ReviewTask)", done_rule, re.IGNORECASE)
+            creates = rev_match.group(1) if rev_match else None
             actions.append(
                 NextAction(
                     id="complete",
@@ -260,13 +294,15 @@ def resolve_tracker_state(
     if task_def and norm in task_def.tracker_state_map:
         return task_def.tracker_state_map[norm]
 
-    if item.tracker:
-        tracker_cfg = storage.get_tracker(item.tracker)
-        if tracker_cfg and norm in tracker_cfg.state_map:
-            return tracker_cfg.state_map[norm]
+    tracker_cfg = storage.get_tracker(item.tracker) if item.tracker else None
+    if tracker_cfg and norm in tracker_cfg.state_map:
+        return tracker_cfg.state_map[norm]
+
+    if tracker_cfg and tracker_cfg.type == "github":
+        return DEFAULT_GITHUB_STATE_MAP.get(norm)
 
     # Sensible default for test tasks
-    if norm == "done" and task_def and task_def.name == "TestTask":
+    if norm == "done" and task_def and task_def.name.endswith("TestTask"):
         return "Verified"
 
     return DEFAULT_YOUTRACK_STATE_MAP.get(norm)
@@ -287,20 +323,18 @@ def sync_transition_to_tracker(
     reason: Optional[str] = None,
     notes: Optional[str] = None,
     comment: Optional[str] = None,
+    target_state_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Synchronizes a twerk Kanban state transition (and optional comment) to the configured tracker via CLI."""
     if not item.key:
         return {"synced": False, "message": "Zadanie nie posiada przypisanego klucza (--key)."}
 
-    tracker_state = resolve_tracker_state(item, kanban_state, storage)
+    tracker_state = target_state_override or resolve_tracker_state(item, kanban_state, storage)
     if not tracker_state:
         return {"synced": False, "message": f"Brak mapowania stanu '{kanban_state}' dla trackera."}
 
-    ok, msg = update_issue_state(
-        key=item.key,
-        target_state=tracker_state,
-        tracker=item.tracker,
-    )
+    tracker_cfg = storage.get_tracker(item.tracker) if item.tracker else None
+    is_github = bool(tracker_cfg and tracker_cfg.type == "github")
 
     comment_result = None
     comment_parts: List[str] = []
@@ -314,13 +348,37 @@ def sync_transition_to_tracker(
         if artifact_name:
             comment_parts.append(f"Artefakt twerk: `{artifact_name}` (slug: `{item.slug}`)")
 
-    if ok and comment_parts:
-        c_ok, c_msg = add_issue_comment(
+    if is_github:
+        repo = resolve_github_repo(
+            project=tracker_cfg.project if tracker_cfg else None,
+            url=tracker_cfg.url if tracker_cfg else None,
             key=item.key,
-            text="\n".join(comment_parts),
+        )
+        ok, msg = update_github_issue_state(
+            key=item.key,
+            target_state=tracker_state,
+            repo=repo,
+        )
+        if ok and comment_parts:
+            c_ok, c_msg = add_github_issue_comment(
+                key=item.key,
+                text="\n".join(comment_parts),
+                repo=repo,
+            )
+            comment_result = {"ok": c_ok, "message": c_msg}
+    else:
+        ok, msg = update_issue_state(
+            key=item.key,
+            target_state=tracker_state,
             tracker=item.tracker,
         )
-        comment_result = {"ok": c_ok, "message": c_msg}
+        if ok and comment_parts:
+            c_ok, c_msg = add_issue_comment(
+                key=item.key,
+                text="\n".join(comment_parts),
+                tracker=item.tracker,
+            )
+            comment_result = {"ok": c_ok, "message": c_msg}
 
     return {
         "synced": ok,
@@ -350,7 +408,9 @@ def apply_done_rules(item: WorkItemDetail, storage: Storage) -> List[WorkItemDet
         return []
 
     created: List[WorkItemDetail] = []
-    if "reviewtask" in done_rule.lower():
+    rev_match = re.search(r"(\w*ReviewTask)", done_rule, re.IGNORECASE)
+    if rev_match:
+        review_task_type = rev_match.group(1)
         review_slug = f"review-{item.slug}"
         if not storage.item_exists(review_slug):
             now = utc_now_iso()
@@ -395,7 +455,7 @@ def apply_done_rules(item: WorkItemDetail, storage: Storage) -> List[WorkItemDet
                     flow.tasks.append(
                         FlowTaskRef(
                             role="review",
-                            type="ReviewTask",
+                            type=review_task_type,
                             slug=review_item.slug,
                             key=review_item.key,
                             status=review_item.state,
@@ -500,7 +560,7 @@ def execute_item_action(
             for flow in storage.find_flows_for_item(item.slug):
                 code_refs = [
                     t for t in flow.tasks
-                    if t.role in ("code", "bug") or t.type in ("CodeTask", "BugTask")
+                    if t.role in ("code", "bug") or t.type.endswith(("CodeTask", "BugTask"))
                 ]
                 if code_refs:
                     target_code_slug = code_refs[-1].slug
@@ -536,6 +596,11 @@ def execute_item_action(
     tracker_sync_info = None
     if sync_tracker or should_auto_sync_tracker(updated_item, storage):
         art_name = Path(artifact_path).name if artifact_path else None
+        state_override: Optional[str] = None
+        if action.id == "notabug":
+            tracker_cfg = storage.get_tracker(updated_item.tracker) if updated_item.tracker else None
+            if tracker_cfg and tracker_cfg.type == "github":
+                state_override = "closed:not_planned"
         tracker_sync_info = sync_transition_to_tracker(
             item=updated_item,
             kanban_state=updated_item.state,
@@ -544,6 +609,7 @@ def execute_item_action(
             reason=reason,
             notes=notes,
             comment=comment,
+            target_state_override=state_override,
         )
 
     return {

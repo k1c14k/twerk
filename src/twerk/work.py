@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from twerk.actions import compute_next_actions, resolve_task_definition
+from twerk.github import extract_github_issue_info, fetch_github_issue, resolve_github_repo
 from twerk.models import ArtifactInfo, WorkItemDetail, WorktreeSession, utc_now_iso
 from twerk.storage import Storage
 from twerk.youtrack import extract_issue_info, fetch_issue_data
@@ -65,11 +66,22 @@ def build_work_prompt(
 
     description = item.description or ""
     if (not description or fetch_tracker) and item.key:
-        data = fetch_issue_data(key=item.key, tracker=item.tracker)
-        if data:
-            info = extract_issue_info(data)
-            if info.get("description"):
-                description = info["description"] or ""
+        tracker_cfg = storage.get_tracker(item.tracker) if item.tracker else None
+        if tracker_cfg and tracker_cfg.type == "github":
+            repo = resolve_github_repo(
+                project=tracker_cfg.project, url=tracker_cfg.url, key=item.key
+            )
+            data = fetch_github_issue(key=item.key, repo=repo)
+            if data:
+                info = extract_github_issue_info(data)
+                if info.get("description"):
+                    description = info["description"] or ""
+        else:
+            data = fetch_issue_data(key=item.key, tracker=item.tracker)
+            if data:
+                info = extract_issue_info(data)
+                if info.get("description"):
+                    description = info["description"] or ""
 
     if not description:
         description = item.title
@@ -91,6 +103,12 @@ def build_work_prompt(
         flow_section = f"\n## Kontekst przepływu (Flow: `{primary_flow.id}` — {primary_flow.flow_def})\n"
         flow_section += f"- **Tytuł:** {primary_flow.title}\n"
         flow_section += f"- **Status logiczny:** `{primary_flow.logical_status}`\n"
+        if primary_flow.props.get("url"):
+            flow_section += f"- **URL:** {primary_flow.props['url']}\n"
+        if primary_flow.props.get("milestone"):
+            flow_section += f"- **Milestone:** {primary_flow.props['milestone']}\n"
+        if primary_flow.props.get("labels"):
+            flow_section += f"- **Etykiety:** {primary_flow.props['labels']}\n"
         gherkin = str(primary_flow.props.get("gherkin") or "").strip()
         if gherkin:
             flow_section += f"\n### Kryteria Akceptacji (Gherkin)\n```gherkin\n{gherkin}\n```\n"
