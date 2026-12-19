@@ -16,31 +16,39 @@ SKILL_GUIDE_TEXT = """# Twerk - Work Item & Flow Management CLI for AI Coding Ag
 
 ## Agent & UI Usage Workflow
 
-### 1. Registering, Ensuring & Inspecting Work Items
-- **Idempotent ensure (find latest iteration or create):**
+### 1. Single-Pass Snapshot, Registering, Ensuring & Inspecting Work Items
+- **Single-pass workspace snapshot (projects, trackers, full flows, full items with artifacts/next_actions/flow_ids, workspaces):**
+  ```bash
+  twerk snapshot --json
+  twerk snapshot --project GOMUD --json
+  ```
+- **Idempotent ensure (find latest iteration or create; auto-resolves `project`):**
   ```bash
   twerk item ensure --key KGD-180 --tracker atlfin --type bug --json
+  twerk item ensure --key "#6" --project GOMUD --json
   ```
 - **Add work item explicitly:**
   ```bash
-  twerk item add <slug> --tracker atlfin --key KGD-12 --type bug Opis zadania
+  twerk item add <slug> --project KGD --tracker atlfin --key KGD-12 --type bug Opis zadania
   ```
-- **List with full artifact paths & declarative next actions:**
+- **List with project filter, full details, artifact paths & declarative next actions:**
   ```bash
-  twerk item list --with-artifacts --with-actions --json
+  twerk item list --project GOMUD --with-artifacts --with-actions --json
+  twerk item list --project GOMUD --full --json
   ```
-- **Inspect items (JSON includes `artifacts_detail` and `next_actions`):**
+- **Inspect items (JSON includes `project`, `artifacts_detail`, `next_actions`, and `flow_ids`):**
   ```bash
   twerk item show <slug> --json
   twerk item find --tracker atlfin --key KGD-12 --json
   ```
 
 ### 2. Transitions, Declarative Actions & Tracker Sync
-- **Direct Kanban transition (optional `--sync-tracker` updates YouTrack via `youtrack` CLI or GitHub Issues via `gh` CLI):**
+- **Direct Kanban transition (tasks with `pr` in `flowdef` require an existing PR before `done` — pass `--pr <URL>`, use `--create-pr`, or create via `twerk work pr <slug>` first; optional `--sync-tracker` updates YouTrack/GitHub):**
   ```bash
   twerk item transition <slug> in_progress [log_file] [--sync-tracker]
   twerk item transition <slug> blocked --reason "Brak środowiska" --blocked-by other-task
-  twerk item transition <slug> done /path/to/testing_log.md --sync-tracker
+  twerk work pr <slug> --json
+  twerk item transition <slug> done /path/to/testing_log.md --pr <PR_URL> [--sync-tracker]
   ```
 - **Execute declarative action from `next_actions` (`start`, `complete`, `accept`, `reject`, `notabug`, `iterate`):**
   ```bash
@@ -58,15 +66,17 @@ SKILL_GUIDE_TEXT = """# Twerk - Work Item & Flow Management CLI for AI Coding Ag
   twerk tracker add atlfin --type youtrack --project KGD
   twerk tracker add gomud --type github --project k1c14k/gomud
   ```
-- **Sync flow from YouTrack or GitHub Issues (single issue or milestone):**
+- **Sync flow from YouTrack or GitHub Issues (single issue/milestone or all registered roots):**
   ```bash
   twerk flow sync KGD KGD-15
   twerk flow sync GOMUD #6
   twerk flow sync GOMUD milestone:3
+  twerk flow sync --all --json
+  twerk flow sync --all --project GOMUD --json
   ```
-- **Review & re-evaluate flows:**
+- **Review & re-evaluate flows (use `--full --json` to include props, gherkin, subflows, and tasks):**
   ```bash
-  twerk flow list
+  twerk flow list --project GOMUD --full --json
   twerk flow show kgd-15
   twerk flow check kgd-15
   twerk flow register /path/to/flowdef.yaml
@@ -81,9 +91,10 @@ SKILL_GUIDE_TEXT = """# Twerk - Work Item & Flow Management CLI for AI Coding Ag
   ```bash
   twerk work prompt <slug> --json
   ```
-- **Optionally prepare / clean up an isolated git worktree (defaults to `/tmp/twerk-worktrees`):**
+- **Optionally prepare worktree, push & create GitHub PR, and clean up:**
   ```bash
   twerk work prepare <slug> --worktree-dir /tmp/twerk-worktrees --json
+  twerk work pr <slug> --json
   twerk work cleanup <slug>
   ```
 """

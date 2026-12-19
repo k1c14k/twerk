@@ -11,12 +11,13 @@ from rich.table import Table
 from twerk.actions import (
     apply_done_rules,
     compute_next_actions,
+    enforce_pr_requirement,
     execute_item_action,
     should_auto_sync_tracker,
     sync_transition_to_tracker,
 )
 from twerk.flow_models import FlowInstance
-from twerk.flow_sync import sync_flow_from_tracker
+from twerk.flow_sync import sync_all_flows, sync_flow_from_tracker
 from twerk.github import (
     extract_github_issue_info,
     extract_repo_from_url,
@@ -32,8 +33,14 @@ from twerk.models import (
     normalize_state,
     utc_now_iso,
 )
+from twerk.snapshot import build_flows_by_item, build_item_payload, build_snapshot
 from twerk.storage import Storage
-from twerk.work import build_work_prompt, cleanup_worktree, prepare_worktree
+from twerk.work import (
+    build_work_prompt,
+    cleanup_worktree,
+    create_pr_for_work_item,
+    prepare_worktree,
+)
 from twerk.youtrack import extract_issue_info, fetch_issue_data, find_instance_url
 
 app = typer.Typer(
@@ -63,7 +70,7 @@ flow_app = typer.Typer(
 )
 work_app = typer.Typer(
     name="work",
-    help="Generate agent prompts and manage optional git worktrees (prompt, prepare, cleanup, list).",
+    help="Generate agent prompts, manage git worktrees, and create PRs (prompt, prepare, pr, cleanup, list).",
     no_args_is_help=True,
 )
 skill_app = typer.Typer(
@@ -88,14 +95,7 @@ def _get_storage(twerk_dir: Optional[Path]) -> Storage:
 
 
 def _item_json_payload(item: WorkItemDetail, storage: Storage, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    payload = item.model_dump(mode="json")
-    artifacts_info = storage.get_item_artifacts_info(item.slug)
-    next_actions = compute_next_actions(item, storage)
-    payload["artifacts_detail"] = [a.model_dump(mode="json") for a in artifacts_info]
-    payload["next_actions"] = [a.model_dump(mode="json") for a in next_actions]
-    if extra:
-        payload.update(extra)
-    return payload
+    return build_item_payload(item, storage, extra=extra)
 
 
 def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -> None:
@@ -103,8 +103,12 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
         console.print_json(data=_item_json_payload(item, storage))
         return
 
+    resolved_project = item.project or storage.resolve_project_name(
+        tracker=item.tracker, key=item.key, slug=item.slug
+    )
     info = f"""[bold]Slug:[/bold] {item.slug}
 [bold]Title:[/bold] {item.title}
+[bold]Project:[/bold] {resolved_project or '-'}
 [bold]State:[/bold] [yellow]{item.state}[/yellow]
 [bold]Iteration:[/bold] {item.iteration}
 [bold]Type:[/bold] {item.type or '-'}
@@ -112,6 +116,8 @@ def _render_item_detail(item: WorkItemDetail, storage: Storage, as_json: bool) -
 """
     if item.parent_slug:
         info += f"[bold]Parent Slug:[/bold] {item.parent_slug}\n"
+    if item.pr_url:
+        info += f"[bold]Pull Request:[/bold] {item.pr_url}\n"
     if item.blocked_reason:
         info += f"[bold red]Blocked Reason:[/bold red] {item.blocked_reason}\n"
     if item.blocked_by:
@@ -195,6 +201,45 @@ def _fetch_tracker_issue_info(
 
 
 # ==========================================
+# SNAPSHOT COMMAND (single-pass full state)
+# ==========================================
+
+@app.command("snapshot")
+def workspace_snapshot(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter snapshot by project (e.g. KGD, GOMUD)"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output full workspace snapshot as JSON"),
+) -> None:
+    """Return a single-pass snapshot of projects, full flows, full items (with artifacts, next_actions, flow_ids), and workspaces."""
+    storage = _get_storage(twerk_dir)
+    snap = build_snapshot(storage, project=project)
+
+    if as_json:
+        console.print_json(data=snap)
+        return
+
+    state_counts: Dict[str, int] = {}
+    for it in snap["items"]:
+        st = it.get("state") or "unknown"
+        state_counts[st] = state_counts.get(st, 0) + 1
+    states_summary = ", ".join(f"{k}: {v}" for k, v in sorted(state_counts.items())) or "brak"
+
+    info = f"""[bold]Katalog:[/bold] {snap['twerk_dir']}
+[bold]Filtr projektu:[/bold] {snap['project'] or '(wszystkie)'}
+[bold]Projekty:[/bold] {len(snap['projects'])}
+[bold]Trackery:[/bold] {len(snap['trackers'])}
+[bold]Flows:[/bold] {len(snap['flows'])}
+[bold]Zadania (items):[/bold] {len(snap['items'])} ({states_summary})
+[bold]Worktrees:[/bold] {len(snap['workspaces'])}
+"""
+    console.print(Panel(info, title="Twerk Workspace Snapshot", expand=False))
+
+
+# ==========================================
 # ITEM COMMANDS
 # ==========================================
 
@@ -203,6 +248,9 @@ def item_add(
     slug: str = typer.Argument(..., help="Unique slug for the work item"),
     description: Optional[List[str]] = typer.Argument(
         None, help="Description/title of the work item"
+    ),
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Project identifier (e.g. KGD, GOMUD); auto-resolved if omitted"
     ),
     tracker: Optional[str] = typer.Option(
         None, "--tracker", "-t", help="Tracker name/profile (e.g. atlfin)"
@@ -228,13 +276,19 @@ def item_add(
         err_console.print(f"[red]Error:[/red] Work item with slug '[bold]{slug}[/bold]' already exists.")
         raise typer.Exit(code=1)
 
+    resolved_tracker = tracker
+    if not resolved_tracker and project:
+        proj_cfg = storage.get_project(project)
+        if proj_cfg and proj_cfg.tracker:
+            resolved_tracker = proj_cfg.tracker
+
     title_text = " ".join(description).strip() if description else ""
     item_desc: Optional[str] = None
     resolved_key = key
 
     # If title or details missing, attempt enrichment from tracker (YouTrack / GitHub)
     if key and (not title_text or not type_):
-        info = _fetch_tracker_issue_info(storage, key=key, tracker=tracker)
+        info = _fetch_tracker_issue_info(storage, key=key, tracker=resolved_tracker)
         if info:
             if not title_text and info.get("summary"):
                 title_text = info["summary"]
@@ -248,11 +302,17 @@ def item_add(
     if not title_text:
         title_text = slug
 
+    resolved_project = storage.resolve_project_name(
+        project=project,
+        tracker=resolved_tracker,
+        key=resolved_key,
+    )
     norm_state = normalize_state(state)
     item = WorkItemDetail(
         slug=slug,
         title=title_text,
-        tracker=tracker,
+        project=resolved_project,
+        tracker=resolved_tracker,
         key=resolved_key,
         type=type_,
         state=norm_state,
@@ -277,8 +337,10 @@ def item_add(
 
     console.print(f"[green]✓[/green] Added work item [bold cyan]{slug}[/bold cyan] (state: [yellow]{norm_state}[/yellow])")
     console.print(f"  Title: {title_text}")
-    if key:
-        console.print(f"  Key: {key} ({tracker or 'default'})")
+    if resolved_project:
+        console.print(f"  Project: {resolved_project}")
+    if resolved_key:
+        console.print(f"  Key: {resolved_key} ({resolved_tracker or 'default'})")
     console.print(f"  Saved to: [dim]{storage.item_yaml_path(slug)}[/dim]")
 
 
@@ -289,6 +351,9 @@ def item_ensure(
     ),
     slug: Optional[str] = typer.Option(
         None, "--slug", help="Optional explicit slug"
+    ),
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Project identifier (e.g. KGD, GOMUD); auto-resolved if omitted"
     ),
     tracker: Optional[str] = typer.Option(
         None, "--tracker", "-t", help="Tracker name/profile (e.g. atlfin)"
@@ -314,14 +379,31 @@ def item_ensure(
 
     storage = _get_storage(twerk_dir)
 
+    resolved_tracker = tracker
+    if not resolved_tracker and project:
+        proj_cfg = storage.get_project(project)
+        if proj_cfg and proj_cfg.tracker:
+            resolved_tracker = proj_cfg.tracker
+
     # Check if already exists before hitting tracker API
     existing: Optional[WorkItemDetail] = None
     if slug and storage.item_exists(slug):
         existing = storage.load_item(slug)
     elif key:
-        existing = storage.find_item_by_key(key=key, tracker=tracker, type_=type_)
+        existing = storage.find_item_by_key(key=key, tracker=resolved_tracker, type_=type_)
 
     if existing:
+        if not existing.project:
+            resolved_proj = storage.resolve_project_name(
+                project=project,
+                tracker=existing.tracker or resolved_tracker,
+                key=existing.key or key,
+                slug=existing.slug,
+            )
+            if resolved_proj:
+                existing.project = resolved_proj
+                existing.updated_at = utc_now_iso()
+                storage.save_item(existing)
         if as_json:
             console.print_json(data=_item_json_payload(existing, storage, extra={"created": False}))
             return
@@ -337,7 +419,7 @@ def item_ensure(
     resolved_key = key
 
     if key and (not title_text or not resolved_type):
-        info = _fetch_tracker_issue_info(storage, key=key, tracker=tracker)
+        info = _fetch_tracker_issue_info(storage, key=key, tracker=resolved_tracker)
         if info:
             if not title_text and info.get("summary"):
                 title_text = info["summary"]
@@ -352,7 +434,8 @@ def item_ensure(
         item, created = storage.ensure_item(
             slug=slug,
             key=resolved_key,
-            tracker=tracker,
+            project=project,
+            tracker=resolved_tracker,
             type_=resolved_type,
             title=title_text or None,
             description=item_desc,
@@ -372,6 +455,8 @@ def item_ensure(
         f"(stan: [yellow]{item.state}[/yellow])"
     )
     console.print(f"  Tytuł: {item.title}")
+    if item.project:
+        console.print(f"  Projekt: {item.project}")
     if item.key:
         console.print(f"  Klucz: {item.key} ({item.tracker or 'default'})")
 
@@ -392,6 +477,15 @@ def item_transition(
     notes: Optional[str] = typer.Option(
         None, "--notes", "-n", help="Optional transition notes"
     ),
+    pr: Optional[str] = typer.Option(
+        None, "--pr", help="Pull Request URL required by done rules (auto-detected from worktree branch if omitted)"
+    ),
+    create_pr: bool = typer.Option(
+        False, "--create-pr", help="Push worktree branch and create GitHub PR automatically before transitioning to done"
+    ),
+    skip_pr_check: bool = typer.Option(
+        False, "--skip-pr-check", help="Bypass flowdef Pull Request requirement guard on transition to done"
+    ),
     sync_tracker: bool = typer.Option(
         False, "--sync-tracker", help="Synchronize mapped state (and optional comment) to the tracker CLI"
     ),
@@ -406,11 +500,21 @@ def item_transition(
     """Transition a work item to a new state in Kanban workflow."""
     storage = _get_storage(twerk_dir)
 
-    if not storage.item_exists(slug):
+    existing_item = storage.load_item(slug)
+    if not existing_item:
         err_console.print(f"[red]Błąd:[/red] Work item '[bold]{slug}[/bold]' nie istnieje w {storage.root}.")
         raise typer.Exit(code=1)
 
     try:
+        storage.validate_transition(existing_item.state, state)
+        resolved_pr = enforce_pr_requirement(
+            item=existing_item,
+            target_state=state,
+            storage=storage,
+            pr_url=pr,
+            create_pr=create_pr,
+            skip_pr_check=skip_pr_check,
+        )
         updated_item = storage.transition_item(
             slug=slug,
             to_state=state,
@@ -418,8 +522,9 @@ def item_transition(
             notes=notes,
             reason=reason,
             blocked_by=blocked_by,
+            pr_url=resolved_pr,
         )
-    except (FileNotFoundError, ValueError, KeyError) as e:
+    except (FileNotFoundError, ValueError, KeyError, RuntimeError) as e:
         err_console.print(f"[red]Błąd:[/red] {e}")
         raise typer.Exit(code=1)
 
@@ -462,6 +567,8 @@ def item_transition(
     if artifact:
         saved_artifact = storage.item_dir_path(slug) / Path(artifact).name
         console.print(f"  Archived artifact: [dim]{saved_artifact}[/dim]")
+    if updated_item.pr_url:
+        console.print(f"  Pull Request: [blue]{updated_item.pr_url}[/blue]")
     for created in created_items:
         console.print(
             f"  Utworzono powiązane zadanie: [bold cyan]{created.slug}[/bold cyan] "
@@ -536,6 +643,15 @@ def item_act(
     notes: Optional[str] = typer.Option(
         None, "--notes", "-n", help="Optional notes"
     ),
+    pr: Optional[str] = typer.Option(
+        None, "--pr", help="Pull Request URL (required for 'complete' on tasks with PR rule)"
+    ),
+    create_pr: bool = typer.Option(
+        False, "--create-pr", help="Push worktree branch and create GitHub PR automatically before completing"
+    ),
+    skip_pr_check: bool = typer.Option(
+        False, "--skip-pr-check", help="Bypass flowdef Pull Request requirement guard"
+    ),
     sync_tracker: bool = typer.Option(
         False, "--sync-tracker", help="Synchronize mapped state to tracker CLI"
     ),
@@ -560,8 +676,11 @@ def item_act(
             notes=notes,
             sync_tracker=sync_tracker,
             comment=comment,
+            pr_url=pr,
+            create_pr=create_pr,
+            skip_pr_check=skip_pr_check,
         )
-    except (KeyError, ValueError, FileNotFoundError) as e:
+    except (KeyError, ValueError, FileNotFoundError, RuntimeError) as e:
         err_console.print(f"[red]Błąd:[/red] {e}")
         raise typer.Exit(code=1)
 
@@ -629,8 +748,14 @@ def item_iterate(
 
 @item_app.command("list")
 def item_list(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter work items by project (e.g. KGD, GOMUD)"
+    ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    full: bool = typer.Option(
+        False, "--full", help="Include full item details (description, transitions, artifacts_detail, next_actions, flow_ids) in JSON output"
     ),
     with_artifacts: bool = typer.Option(
         False, "--with-artifacts", help="Include full artifacts metadata with absolute paths"
@@ -646,31 +771,99 @@ def item_list(
     storage = _get_storage(twerk_dir)
     index = storage.load_index()
 
+    need_context = bool(project or full or with_actions or any(not s.project for s in index.items))
+    projects = storage.load_projects().projects if need_context else None
+    trackers = storage.load_trackers().trackers if need_context else None
+    all_flows = storage.load_all_flow_instances() if need_context else None
+    flows_by_item = build_flows_by_item(all_flows) if all_flows is not None else None
+    catalog = storage.load_flow_catalog() if (full or with_actions) else None
+
+    project_filter_lower = project.strip().lower() if project and project.strip() else None
+
+    filtered_summaries = []
+    effective_projects: Dict[str, Optional[str]] = {}
+    for summary in index.items:
+        eff_proj = summary.project or (
+            storage.resolve_project_name(
+                tracker=summary.tracker,
+                key=summary.key,
+                slug=summary.slug,
+                projects=projects,
+                trackers=trackers,
+                flows_by_item=flows_by_item,
+            )
+            if need_context
+            else None
+        )
+        effective_projects[summary.slug] = eff_proj
+        if project_filter_lower:
+            if not eff_proj or eff_proj.strip().lower() != project_filter_lower:
+                continue
+        filtered_summaries.append(summary)
+
     if as_json:
+        if full:
+            full_items: List[Dict[str, Any]] = []
+            for summary in filtered_summaries:
+                detail = storage.load_item(summary.slug)
+                if detail:
+                    full_items.append(
+                        build_item_payload(
+                            detail,
+                            storage,
+                            catalog=catalog,
+                            projects=projects,
+                            trackers=trackers,
+                            flows_by_item=flows_by_item,
+                        )
+                    )
+            console.print_json(data={"items": full_items})
+            return
+
         if not with_artifacts and not with_actions:
-            console.print_json(data=index.model_dump(mode="json"))
+            entries = []
+            for summary in filtered_summaries:
+                entry = summary.model_dump(mode="json")
+                entry["project"] = effective_projects.get(summary.slug)
+                entries.append(entry)
+            console.print_json(data={"items": entries})
             return
 
         enriched_items: List[Dict[str, Any]] = []
-        for summary in index.items:
+        for summary in filtered_summaries:
             entry = summary.model_dump(mode="json")
+            entry["project"] = effective_projects.get(summary.slug)
+            detail = storage.load_item(summary.slug)
             if with_artifacts:
-                arts = storage.get_item_artifacts_info(summary.slug)
+                arts = storage.get_item_artifacts_info(summary.slug, item=detail)
                 entry["artifacts"] = [a.model_dump(mode="json") for a in arts]
             if with_actions:
-                detail = storage.load_item(summary.slug)
-                acts = compute_next_actions(detail, storage) if detail else []
+                item_flows = flows_by_item.get(summary.slug, []) if flows_by_item is not None else None
+                acts = (
+                    compute_next_actions(
+                        detail,
+                        storage,
+                        catalog=catalog,
+                        item_flows=item_flows,
+                        projects=projects,
+                        flows_by_item=flows_by_item,
+                    )
+                    if detail
+                    else []
+                )
                 entry["next_actions"] = [a.model_dump(mode="json") for a in acts]
             enriched_items.append(entry)
         console.print_json(data={"items": enriched_items})
         return
 
-    if not index.items:
-        console.print(f"[yellow]No work items found in {storage.root}.[/yellow]")
+    if not filtered_summaries:
+        proj_msg = f" for project '{project}'" if project else ""
+        console.print(f"[yellow]No work items found{proj_msg} in {storage.root}.[/yellow]")
         return
 
     table = Table(title=f"Work Items ({storage.root})", show_header=True, header_style="bold magenta")
     table.add_column("Slug", style="cyan", no_wrap=True)
+    table.add_column("Project", style="green")
     table.add_column("State", style="yellow")
     table.add_column("Type", style="green")
     table.add_column("Key", style="blue")
@@ -679,9 +872,10 @@ def item_list(
         table.add_column("Artifacts", style="dim")
     table.add_column("Updated", style="dim")
 
-    for it in index.items:
+    for it in filtered_summaries:
         row = [
             it.slug,
+            effective_projects.get(it.slug) or "-",
             it.state,
             it.type or "-",
             f"{it.key} ({it.tracker})" if it.key and it.tracker else (it.key or "-"),
@@ -952,6 +1146,9 @@ def project_add(
     env_instructions: Optional[str] = typer.Option(
         None, "--env-instructions", help="Environment/test instructions injected into agent prompts"
     ),
+    sync_root: Optional[List[str]] = typer.Option(
+        None, "--sync-root", help="Optional root key(s) for 'flow sync --all' (repeatable, e.g. KGD-15, milestone:3)"
+    ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
@@ -969,6 +1166,13 @@ def project_add(
             err_console.print(f"[red]Błąd rejestracji flowdef:[/red] {e}")
             raise typer.Exit(code=1)
 
+    existing_proj = storage.get_project(name)
+    resolved_sync_roots = (
+        [r.strip() for r in sync_root if r.strip()]
+        if sync_root is not None
+        else (existing_proj.sync_roots if existing_proj else [])
+    )
+
     proj = ProjectConfig(
         name=name,
         repo_path=resolved_repo,
@@ -978,7 +1182,8 @@ def project_add(
         branch_template=branch_template,
         default_worktree_dir=worktree_dir,
         env_instructions=env_instructions,
-        created_at=utc_now_iso(),
+        sync_roots=resolved_sync_roots,
+        created_at=existing_proj.created_at if existing_proj else utc_now_iso(),
         updated_at=utc_now_iso(),
     )
     storage.save_project(proj)
@@ -1055,6 +1260,8 @@ def project_show(
 [bold]Szablon gałęzi:[/bold] {proj.branch_template}
 [bold]Katalog worktree:[/bold] {proj.default_worktree_dir}
 """
+    if proj.sync_roots:
+        info += f"[bold]Sync roots:[/bold] {', '.join(proj.sync_roots)}\n"
     console.print(Panel(info, title=f"Projekt: {proj.name}", expand=False))
 
 
@@ -1080,8 +1287,18 @@ def project_remove(
 
 @flow_app.command("sync")
 def flow_sync(
-    project: str = typer.Argument(..., help="Project key or identifier (e.g. KGD, GOMUD)"),
-    key: str = typer.Argument(..., help="Issue or milestone key to sync flow from (e.g. KGD-15, #6, milestone:3)"),
+    project: Optional[str] = typer.Argument(
+        None, help="Project key or identifier (e.g. KGD, GOMUD); omit when using --all"
+    ),
+    key: Optional[str] = typer.Argument(
+        None, help="Issue or milestone key to sync flow from (e.g. KGD-15, #6, milestone:3); omit when using --all"
+    ),
+    sync_all: bool = typer.Option(
+        False, "--all", help="Re-synchronize all registered root flows from their trackers"
+    ),
+    project_filter: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Filter project when using --all (e.g. KGD, GOMUD)"
+    ),
     tracker: Optional[str] = typer.Option(
         None, "--tracker", "-t", help="Tracker profile identifier (e.g. atlfin, gomud)"
     ),
@@ -1092,10 +1309,67 @@ def flow_sync(
 ) -> None:
     """Synchronize workflow and child tasks from issue tracker (YouTrack or GitHub)."""
     storage = _get_storage(twerk_dir)
+
+    if sync_all:
+        effective_project = project_filter or project
+        summary = sync_all_flows(
+            storage=storage,
+            project=effective_project,
+            tracker_name=tracker,
+        )
+        counts = summary["counts"]
+        if as_json:
+            console.print_json(data=summary)
+            if counts["roots_synced"] == 0 and counts["roots_failed"] > 0:
+                raise typer.Exit(code=1)
+            return
+
+        if not summary["synced_roots"] and not summary["errors"]:
+            proj_msg = f" dla projektu '{effective_project}'" if effective_project else ""
+            console.print(
+                f"[yellow]Brak zarejestrowanych root flow do synchronizacji{proj_msg} w {storage.root}.[/yellow]"
+            )
+            return
+
+        console.print(
+            f"[green]✓[/green] Zsynchronizowano root flow: [bold]{counts['roots_synced']}[/bold]"
+            + (f" ([red]błędy: {counts['roots_failed']}[/red])" if counts["roots_failed"] else "")
+        )
+        for r in summary["synced_roots"]:
+            console.print(
+                f"  • [{r['project']}] [cyan]{r['flow_id']}[/cyan] ({r['key']}) -> "
+                f"[yellow]{r['logical_status']}[/yellow] "
+                f"(subflows: {r['subflows_count']}, tasks: {r['tasks_count']})"
+            )
+        console.print(
+            f"  Zmiany: dodano {counts['flows_added']} flow / {counts['items_added']} zadań, "
+            f"zaktualizowano {counts['flows_updated']} flow / {counts['items_updated']} zadań, "
+            f"zmiana statusu {counts['flows_status_changed']} flow / {counts['items_status_changed']} zadań."
+        )
+        for sc in summary["status_changed"]["items"]:
+            console.print(
+                f"    ⇄ Zadanie [cyan]{sc['slug']}[/cyan] ({sc.get('key') or '-'}): "
+                f"[dim]{sc['from']}[/dim] -> [bold yellow]{sc['to']}[/bold yellow]"
+            )
+        for err in summary["errors"]:
+            err_console.print(
+                f"[red]✗ Błąd [{err['project']}] {err['key']}:[/red] {err['error']}"
+            )
+        if counts["roots_synced"] == 0 and counts["roots_failed"] > 0:
+            raise typer.Exit(code=1)
+        return
+
+    resolved_project = project or project_filter
+    if not resolved_project or not key:
+        err_console.print(
+            "[red]Błąd:[/red] Podaj <project> i <key> (np. `twerk flow sync KGD KGD-15`) albo użyj flagi `--all`."
+        )
+        raise typer.Exit(code=1)
+
     try:
         result = sync_flow_from_tracker(
             storage=storage,
-            project=project,
+            project=resolved_project,
             root_key=key,
             tracker_name=tracker,
         )
@@ -1146,6 +1420,9 @@ def flow_list(
     project: Optional[str] = typer.Option(
         None, "--project", "-p", help="Filter flows by project (e.g. KGD)"
     ),
+    full: bool = typer.Option(
+        False, "--full", help="Include full flow details (props, gherkin, subflows, tasks) in JSON output"
+    ),
     twerk_dir: Optional[Path] = typer.Option(
         None, "--dir", "-d", help="Custom twerked directory path"
     ),
@@ -1153,6 +1430,16 @@ def flow_list(
 ) -> None:
     """List all tracked flow instances."""
     storage = _get_storage(twerk_dir)
+
+    if full and as_json:
+        full_flows = storage.load_all_flow_instances()
+        if project:
+            full_flows = [
+                f for f in full_flows if f.project and f.project.lower() == project.lower()
+            ]
+        console.print_json(data=[f.model_dump(mode="json") for f in full_flows])
+        return
+
     flows_index = storage.load_flows_index()
     flows = flows_index.flows
     if project:
@@ -1383,6 +1670,48 @@ def work_prepare(
     console.print(f"  Ścieżka: {payload['worktree_path']}")
     console.print(f"  Gałąź: {payload['branch']}")
     console.print(f"  Typ zadania: {payload['task_type']}")
+
+
+@work_app.command("pr")
+def work_pr(
+    slug: str = typer.Argument(..., help="Slug of the work item to create/link a GitHub PR for"),
+    title: Optional[str] = typer.Option(
+        None, "--title", help="Optional custom Pull Request title"
+    ),
+    body: Optional[str] = typer.Option(
+        None, "--body", help="Optional custom Pull Request body"
+    ),
+    draft: bool = typer.Option(
+        False, "--draft", help="Create the Pull Request as a draft"
+    ),
+    twerk_dir: Optional[Path] = typer.Option(
+        None, "--dir", "-d", help="Custom twerked directory path"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Push the item's worktree branch, create or reuse a GitHub Pull Request, and link pr_url on the item."""
+    storage = _get_storage(twerk_dir)
+    try:
+        payload = create_pr_for_work_item(
+            slug=slug,
+            storage=storage,
+            title=title,
+            body=body,
+            draft=draft,
+        )
+    except (KeyError, ValueError, RuntimeError) as e:
+        err_console.print(f"[red]Błąd:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        console.print_json(data=payload)
+        return
+
+    verb = "Powiązano istniejący" if payload.get("reused") else "Utworzono"
+    console.print(f"[green]✓[/green] {verb} Pull Request dla [bold cyan]{slug}[/bold cyan]")
+    console.print(f"  PR URL: [blue]{payload['pr_url']}[/blue]")
+    if payload.get("branch"):
+        console.print(f"  Gałąź: {payload['branch']} -> {payload.get('base_branch') or 'main'}")
 
 
 @work_app.command("cleanup")

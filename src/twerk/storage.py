@@ -150,9 +150,12 @@ class Storage:
             shutil.copy2(src, dest)
         return filename
 
-    def get_item_artifacts_info(self, slug: str) -> List[ArtifactInfo]:
+    def get_item_artifacts_info(
+        self, slug: str, item: Optional[WorkItemDetail] = None
+    ) -> List[ArtifactInfo]:
         """Returns rich metadata with absolute paths for all artifacts of an item."""
-        item = self.load_item(slug)
+        if item is None:
+            item = self.load_item(slug)
         item_dir = self.item_dir_path(slug)
 
         names: List[str] = []
@@ -213,6 +216,7 @@ class Storage:
         notes: Optional[str] = None,
         reason: Optional[str] = None,
         blocked_by: Optional[List[str]] = None,
+        pr_url: Optional[str] = None,
     ) -> WorkItemDetail:
         item = self.load_item(slug)
         if not item:
@@ -227,6 +231,9 @@ class Storage:
             if artifact_name not in item.artifacts:
                 item.artifacts.append(artifact_name)
 
+        if pr_url:
+            item.pr_url = pr_url.strip()
+
         if target_state == "blocked":
             item.blocked_reason = reason
             item.blocked_by = blocked_by or []
@@ -239,6 +246,7 @@ class Storage:
             to_state=target_state,
             timestamp=utc_now_iso(),
             artifact=artifact_name,
+            pr_url=pr_url.strip() if pr_url else None,
             notes=notes,
             reason=reason if target_state == "blocked" else None,
             blocked_by=blocked_by if target_state == "blocked" and blocked_by else [],
@@ -268,11 +276,15 @@ class Storage:
             next_iter += 1
             next_slug = f"{root_slug}-v{next_iter}"
 
+        resolved_project = item.project or self.resolve_project_name(
+            tracker=item.tracker, key=item.key, slug=item.slug
+        )
         base_title = re.sub(r"\s*\(iteracja\s+\d+\)$", "", item.title)
         new_title = title or f"{base_title} (iteracja {next_iter})"
         new_item = WorkItemDetail(
             slug=next_slug,
             title=new_title,
+            project=resolved_project,
             tracker=item.tracker,
             key=item.key,
             type=item.type,
@@ -363,6 +375,7 @@ class Storage:
         *,
         slug: Optional[str] = None,
         key: Optional[str] = None,
+        project: Optional[str] = None,
         tracker: Optional[str] = None,
         type_: Optional[str] = None,
         title: Optional[str] = None,
@@ -373,15 +386,25 @@ class Storage:
 
         Returns (item, created).
         """
+        existing: Optional[WorkItemDetail] = None
         if slug and self.item_exists(slug):
             existing = self.load_item(slug)
-            if existing:
-                return existing, False
-
-        if key:
+        elif key:
             existing = self.find_item_by_key(key=key, tracker=tracker, type_=type_)
-            if existing:
-                return existing, False
+
+        if existing:
+            if not existing.project:
+                resolved_proj = self.resolve_project_name(
+                    project=project,
+                    tracker=existing.tracker or tracker,
+                    key=existing.key or key,
+                    slug=existing.slug,
+                )
+                if resolved_proj:
+                    existing.project = resolved_proj
+                    existing.updated_at = utc_now_iso()
+                    self.save_item(existing)
+            return existing, False
 
         norm_state = normalize_state(state)
         if norm_state not in VALID_ITEM_STATES:
@@ -409,11 +432,17 @@ class Storage:
                 resolved_slug = f"{slug_base}-{counter}"
                 counter += 1
 
+        resolved_project = self.resolve_project_name(
+            project=project,
+            tracker=tracker,
+            key=key,
+        )
         resolved_title = (title or "").strip() or key or resolved_slug
         now = utc_now_iso()
         new_item = WorkItemDetail(
             slug=resolved_slug,
             title=resolved_title,
+            project=resolved_project,
             tracker=tracker,
             key=key,
             type=type_,
@@ -524,29 +553,144 @@ class Storage:
             return True
         return False
 
-    def find_project_for_item(self, item: WorkItemDetail) -> Optional[ProjectConfig]:
+    def resolve_project_name(
+        self,
+        *,
+        project: Optional[str] = None,
+        tracker: Optional[str] = None,
+        key: Optional[str] = None,
+        slug: Optional[str] = None,
+        flow_project: Optional[str] = None,
+        projects: Optional[List[ProjectConfig]] = None,
+        trackers: Optional[List[TrackerConfig]] = None,
+        flows_by_item: Optional[Dict[str, List[FlowInstance]]] = None,
+    ) -> Optional[str]:
+        """Deterministically resolves canonical project name from explicit arg, flow, key prefix, or tracker."""
+        proj_list = projects if projects is not None else self.load_projects().projects
+        proj_by_lower = {p.name.lower(): p for p in proj_list}
+
+        def _canonical(name: Optional[str]) -> Optional[str]:
+            if not name:
+                return None
+            cleaned = name.strip()
+            if not cleaned:
+                return None
+            match = proj_by_lower.get(cleaned.lower())
+            return match.name if match else cleaned
+
+        # 1. Explicit project argument
+        if project and project.strip():
+            return _canonical(project)
+
+        # 2. Explicit flow project context
+        if flow_project and flow_project.strip():
+            return _canonical(flow_project)
+
+        # 3. Owning flow's project
+        if slug:
+            item_flows = (
+                flows_by_item.get(slug, [])
+                if flows_by_item is not None
+                else self.find_flows_for_item(slug)
+            )
+            for fl in item_flows:
+                if fl.project:
+                    return _canonical(fl.project)
+
+        # 4. Key prefix matching a configured project (e.g. KGD-180 -> KGD)
+        if key and "-" in key:
+            prefix = key.split("-", 1)[0].strip()
+            if prefix and prefix.lower() in proj_by_lower:
+                return proj_by_lower[prefix.lower()].name
+
+        # 5. Configured project whose tracker matches `tracker`
+        if tracker:
+            t_lower = tracker.strip().lower()
+            matching_projs = [
+                p for p in proj_list if p.tracker and p.tracker.strip().lower() == t_lower
+            ]
+            if len(matching_projs) == 1:
+                return matching_projs[0].name
+            if len(matching_projs) > 1:
+                # Try matching tracker.project to one of the configured projects
+                tr_list = trackers if trackers is not None else self.load_trackers().trackers
+                tr_cfg = next((t for t in tr_list if t.name.lower() == t_lower), None)
+                if tr_cfg and tr_cfg.project:
+                    for p in matching_projs:
+                        if p.name.lower() == tr_cfg.project.strip().lower():
+                            return p.name
+                return matching_projs[0].name
+
+            # Fallback: tracker config's default project key (only if not GitHub owner/repo)
+            tr_list = trackers if trackers is not None else self.load_trackers().trackers
+            tr_cfg = next((t for t in tr_list if t.name.lower() == t_lower), None)
+            if tr_cfg and tr_cfg.project and "/" not in tr_cfg.project:
+                return _canonical(tr_cfg.project)
+
+        return None
+
+    def find_project_for_item(
+        self,
+        item: WorkItemDetail | WorkItemSummary,
+        *,
+        projects: Optional[List[ProjectConfig]] = None,
+        flows_by_item: Optional[Dict[str, List[FlowInstance]]] = None,
+    ) -> Optional[ProjectConfig]:
+        proj_list = projects if projects is not None else self.load_projects().projects
+        proj_by_lower = {p.name.lower(): p for p in proj_list}
+
+        # 0. Explicit project field on WorkItem (deterministic)
+        if item.project:
+            proj = proj_by_lower.get(item.project.strip().lower())
+            if proj:
+                return proj
+
         # 1. Check owning flow's project
-        flows = self.find_flows_for_item(item.slug)
-        for fl in flows:
+        item_flows = (
+            flows_by_item.get(item.slug, [])
+            if flows_by_item is not None
+            else self.find_flows_for_item(item.slug)
+        )
+        for fl in item_flows:
             if fl.project:
-                proj = self.get_project(fl.project)
+                proj = proj_by_lower.get(fl.project.strip().lower())
                 if proj:
                     return proj
 
         # 2. Check key prefix (e.g. KGD-180 -> KGD)
         if item.key and "-" in item.key:
-            prefix = item.key.split("-", 1)[0]
-            proj = self.get_project(prefix)
+            prefix = item.key.split("-", 1)[0].strip()
+            proj = proj_by_lower.get(prefix.lower())
             if proj:
                 return proj
 
         # 3. Check tracker matching project
         if item.tracker:
-            for p in self.load_projects().projects:
+            for p in proj_list:
                 if p.tracker and p.tracker.lower() == item.tracker.lower():
                     return p
 
         return None
+
+    def load_all_items(self) -> List[WorkItemDetail]:
+        """Loads full WorkItemDetail for all indexed items in a single pass."""
+        index = self.load_index()
+        result: List[WorkItemDetail] = []
+        for summary in index.items:
+            detail = self.load_item(summary.slug)
+            if detail:
+                result.append(detail)
+        return result
+
+    def load_all_flow_instances(self) -> List[FlowInstance]:
+        """Loads full FlowInstance for all indexed flows in a single pass."""
+        index = self.load_flows_index()
+        result: List[FlowInstance] = []
+        for summary in index.flows:
+            inst = self.load_flow_instance(summary.id)
+            if inst:
+                result.append(inst)
+        return result
 
     # Worktree session operations
     def load_workspaces(self) -> WorkspacesData:

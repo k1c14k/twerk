@@ -169,16 +169,29 @@ def test_done_rule_auto_creates_review_task_and_reconcile(tmp_path: Path):
 
     res_done = runner.invoke(
         app,
-        ["item", "transition", "bug-kgd-180", "done", str(fix_log), "--json", "--dir", str(twerk_dir)],
+        [
+            "item",
+            "transition",
+            "bug-kgd-180",
+            "done",
+            str(fix_log),
+            "--pr",
+            "https://github.com/k1c14k/kgd/pull/180",
+            "--json",
+            "--dir",
+            str(twerk_dir),
+        ],
     )
     assert res_done.exit_code == 0, res_done.output
     done_payload = json.loads(res_done.output)
+    assert done_payload["pr_url"] == "https://github.com/k1c14k/kgd/pull/180"
     assert len(done_payload["created_items"]) == 1
     review = done_payload["created_items"][0]
     assert review["slug"] == "review-bug-kgd-180"
     assert review["type"] == "review"
     assert review["state"] == "to_do"
     assert review["parent_slug"] == "bug-kgd-180"
+    assert review["pr_url"] == "https://github.com/k1c14k/kgd/pull/180"
 
     # 2. Ensure with --type bug still returns bug-kgd-180 (not the review)
     res_ens_bug = runner.invoke(

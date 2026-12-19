@@ -4,7 +4,12 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from twerk.actions import compute_next_actions, resolve_task_definition
+from twerk.actions import (
+    compute_next_actions,
+    resolve_or_create_pr,
+    resolve_task_definition,
+    task_requires_pr,
+)
 from twerk.github import extract_github_issue_info, fetch_github_issue, resolve_github_repo
 from twerk.models import ArtifactInfo, WorkItemDetail, WorktreeSession, utc_now_iso
 from twerk.storage import Storage
@@ -114,9 +119,40 @@ def build_work_prompt(
             flow_section += f"\n### Kryteria Akceptacji (Gherkin)\n```gherkin\n{gherkin}\n```\n"
 
     twerk_dir_resolved = str(storage.root.resolve())
+    ws = storage.get_workspace(item.slug)
+    needs_pr = task_requires_pr(task_def)
     env_parts = []
     if project and project.env_instructions:
         env_parts.append(f"## Środowisko i instrukcje projektu ({project.name})\n{project.env_instructions.strip()}")
+
+    if needs_pr:
+        base_branch = ws.base_branch if ws else (project.base_branch if project else "main")
+        branch_name = ws.branch if ws else f"twerk/{item.type or 'task'}/{item.slug}"
+        if item.pr_url:
+            env_parts.append(
+                f"## Pull Request\n"
+                f"- Powiązany PR: {item.pr_url}\n"
+                f"- Zakończenie zadania (`done`) użyje tego PR-a i przekaże go do Code Review."
+            )
+        else:
+            env_parts.append(
+                f"## Pull Request (WYMAGANY przed zakończeniem zadania)\n"
+                f"Przejście zadania `{item.slug}` do stanu `done` jest zablokowane bez istniejącego Pull Requesta.\n"
+                f"Po zakończeniu implementacji i testów:\n"
+                f"1. Zacommituj wszystkie zmiany na gałęzi `{branch_name}`.\n"
+                f"2. Wypchnij gałąź i utwórz Pull Request do `{base_branch}` poleceniem:\n"
+                f"   `twerk work pr {item.slug} --dir {twerk_dir_resolved}`\n"
+                f"   (lub ręcznie: `git push -u origin {branch_name} && gh pr create --base {base_branch} --head {branch_name}`).\n"
+                f"3. Następnie zakończ zadanie podając URL PR (lub dodając `--create-pr`):\n"
+                f"   `twerk item transition {item.slug} done <artefakt> --pr <URL_PR> --dir {twerk_dir_resolved}`"
+            )
+    elif item.pr_url:
+        env_parts.append(
+            f"## Pull Request do przeglądu\n"
+            f"- **URL PR:** {item.pr_url}\n"
+            f"- Sprawdź zmiany przez `gh pr view {item.pr_url}` oraz `gh pr diff {item.pr_url}`."
+        )
+
     env_parts.append(
         f"## Katalog danych twerk\n"
         f"Wszystkie wywołania `twerk` wykonuj ZAWSZE z flagą `--dir {twerk_dir_resolved}`. "
@@ -128,7 +164,12 @@ def build_work_prompt(
 
     actions_lines = []
     for act in next_actions:
-        extra = f" *(wymagany artefakt: `{act.artifact_required}`)*" if act.artifact_required else ""
+        extras = []
+        if act.artifact_required:
+            extras.append(f"wymagany artefakt: `{act.artifact_required}`")
+        if act.pr_required and not item.pr_url:
+            extras.append("wymagany Pull Request: `--pr <URL>` lub `--create-pr`")
+        extra = f" *({'; '.join(extras)})*" if extras else ""
         actions_lines.append(f"- **{act.label}** (`{act.id}`): `{act.command}`{extra}")
     actions_section = "\n".join(actions_lines) if actions_lines else "_Brak dostępnych akcji._"
 
@@ -146,6 +187,7 @@ def build_work_prompt(
         "description": description,
         "gherkin": gherkin,
         "project": project.name if project else "-",
+        "pr_url": item.pr_url or "-",
         "parent_section": parent_section,
         "flow_section": flow_section,
         "env_section": env_section,
@@ -165,10 +207,52 @@ def build_work_prompt(
         "task_type": task_type,
         "project": project.name if project else None,
         "flow_id": primary_flow.id if primary_flow else None,
+        "pr_url": item.pr_url,
+        "pr_required": needs_pr,
         "prompt": prompt_text.strip() + "\n",
         "artifacts": [a.model_dump(mode="json") for a in artifacts],
         "parent_artifacts": [a.model_dump(mode="json") for a in parent_artifacts],
         "next_actions": [a.model_dump(mode="json") for a in next_actions],
+    }
+
+
+def create_pr_for_work_item(
+    slug: str,
+    storage: Storage,
+    *,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+    draft: bool = False,
+) -> Dict[str, Any]:
+    """Pushes the item's worktree branch (if needed), creates or reuses its GitHub PR, and saves pr_url on the item."""
+    item = storage.load_item(slug)
+    if not item:
+        raise KeyError(f"Work item '{slug}' nie istnieje w {storage.root}.")
+
+    had_pr = bool(item.pr_url)
+    pr_url = resolve_or_create_pr(
+        item,
+        storage,
+        create_pr=True,
+        draft=draft,
+        title=title,
+        body=body,
+    )
+    if not pr_url:
+        raise RuntimeError(f"Nie udało się ustalić ani utworzyć Pull Requesta dla '{slug}'.")
+
+    if item.pr_url != pr_url:
+        item.pr_url = pr_url
+        item.updated_at = utc_now_iso()
+        storage.save_item(item)
+
+    ws = storage.get_workspace(slug)
+    return {
+        "slug": slug,
+        "pr_url": pr_url,
+        "reused": had_pr,
+        "branch": ws.branch if ws else None,
+        "base_branch": ws.base_branch if ws else None,
     }
 
 

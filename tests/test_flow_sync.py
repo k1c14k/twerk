@@ -124,12 +124,16 @@ def test_flow_sync_and_status_evaluation(mock_links, mock_data, tmp_path: Path):
     inst_updated = storage.load_flow_instance("kgd-15")
     assert inst_updated.logical_status == "in_progress"
 
-    # Transition initial tasks to done (CodeTask/BugTask automatically spawn ReviewTasks in to_do)
-    for t in inst_updated.tasks:
+    # Transition initial tasks to done (CodeTask/BugTask require PR and auto-spawn ReviewTasks in to_do)
+    for idx, t in enumerate(inst_updated.tasks, start=1):
         if t.status != "done":
             if t.status == "to_do":
                 runner.invoke(app, ["item", "transition", t.slug, "in_progress", "--dir", str(twerk_dir)])
-            runner.invoke(app, ["item", "transition", t.slug, "done", "--dir", str(twerk_dir)])
+            cmd = ["item", "transition", t.slug, "done", "--dir", str(twerk_dir)]
+            if t.role in ("code", "bug"):
+                cmd.extend(["--pr", f"https://github.com/k1c14k/kgd/pull/{idx}"])
+            res_t_done = runner.invoke(app, cmd)
+            assert res_t_done.exit_code == 0, res_t_done.output
 
     # Flow must still be in_progress because ReviewTasks spawned for CodeTask/BugTask are pending
     inst_pending_review = storage.load_flow_instance("kgd-15")

@@ -56,6 +56,7 @@ class NextAction(BaseModel):
     command: str
     target_state: Optional[str] = None
     artifact_required: Optional[str] = None
+    pr_required: bool = False
     requires_reason: bool = False
     creates_item: Optional[str] = None
 
@@ -65,6 +66,7 @@ class TransitionRecord(BaseModel):
     to_state: str
     timestamp: str = Field(default_factory=utc_now_iso)
     artifact: Optional[str] = None
+    pr_url: Optional[str] = None
     notes: Optional[str] = None
     reason: Optional[str] = None
     blocked_by: List[str] = Field(default_factory=list)
@@ -73,12 +75,14 @@ class TransitionRecord(BaseModel):
 class WorkItemSummary(BaseModel):
     slug: str
     title: str
+    project: Optional[str] = None
     tracker: Optional[str] = None
     key: Optional[str] = None
     type: Optional[str] = None
     state: str = "to_do"
     iteration: int = 1
     parent_slug: Optional[str] = None
+    pr_url: Optional[str] = None
     blocked_by: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
@@ -87,12 +91,14 @@ class WorkItemSummary(BaseModel):
 class WorkItemDetail(BaseModel):
     slug: str
     title: str
+    project: Optional[str] = None
     tracker: Optional[str] = None
     key: Optional[str] = None
     type: Optional[str] = None
     state: str = "to_do"
     iteration: int = 1
     parent_slug: Optional[str] = None
+    pr_url: Optional[str] = None
     blocked_reason: Optional[str] = None
     blocked_by: List[str] = Field(default_factory=list)
     description: Optional[str] = None
@@ -105,12 +111,14 @@ class WorkItemDetail(BaseModel):
         return WorkItemSummary(
             slug=self.slug,
             title=self.title,
+            project=self.project,
             tracker=self.tracker,
             key=self.key,
             type=self.type,
             state=self.state,
             iteration=self.iteration,
             parent_slug=self.parent_slug,
+            pr_url=self.pr_url,
             blocked_by=self.blocked_by,
             created_at=self.created_at,
             updated_at=self.updated_at,
@@ -146,6 +154,7 @@ class ProjectConfig(BaseModel):
     branch_template: str = "twerk/{type}/{slug}"
     default_worktree_dir: str = "/tmp/twerk-worktrees"
     env_instructions: Optional[str] = None
+    sync_roots: List[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

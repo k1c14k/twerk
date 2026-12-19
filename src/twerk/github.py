@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -28,6 +29,146 @@ _GH_MILESTONE_URL_RE = re.compile(
     r"https?://github\.com/(?P<repo>[^/\s]+/[^/\s]+)/milestone/(?P<num>\d+)",
     re.IGNORECASE,
 )
+_GH_SSH_REMOTE_RE = re.compile(
+    r"(?:git@|ssh://git@)github\.com[:/](?P<repo>[^/\s]+/[^/\s/.]+?)(?:\.git)?$",
+    re.IGNORECASE,
+)
+_PR_URL_RE = re.compile(
+    r"^https?://[^\s]+/(?:pull|pulls|merge_requests|pull-requests)/\d+(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+
+
+def is_valid_pr_url(url: Optional[str]) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    return bool(_PR_URL_RE.match(url.strip()))
+
+
+def resolve_github_repo_from_git_dir(repo_path: Optional[Path | str]) -> Optional[str]:
+    """Resolves GitHub 'owner/repo' from a local git repository's 'origin' remote URL."""
+    if not repo_path:
+        return None
+    p = Path(repo_path)
+    if not p.exists():
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(p), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        remote = res.stdout.strip()
+    except Exception:
+        return None
+
+    m_ssh = _GH_SSH_REMOTE_RE.match(remote)
+    if m_ssh:
+        return m_ssh.group("repo")
+    return extract_repo_from_url(remote)
+
+
+def find_github_pr_for_branch(
+    branch: str,
+    repo: Optional[str] = None,
+    cwd: Optional[Path | str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Finds an OPEN or MERGED GitHub Pull Request for the given head branch via `gh pr list`."""
+    if not is_gh_available() or not branch:
+        return None
+
+    cmd = [
+        "gh",
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "all",
+        "--limit",
+        "10",
+        "--json",
+        "number,url,state,title,baseRefName,headRefName",
+    ]
+    if repo:
+        cmd.extend(["-R", repo])
+
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd and Path(cwd).exists() else None,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        prs = json.loads(res.stdout)
+        if not isinstance(prs, list) or not prs:
+            return None
+    except Exception:
+        return None
+
+    # Prefer OPEN PR, then MERGED PR; ignore CLOSED (unmerged) PRs
+    for preferred_state in ("OPEN", "MERGED"):
+        for pr in prs:
+            if str(pr.get("state") or "").upper() == preferred_state and pr.get("url"):
+                return pr
+    return None
+
+
+def create_github_pr(
+    *,
+    branch: str,
+    base_branch: str,
+    title: str,
+    body: str,
+    repo: Optional[str] = None,
+    cwd: Optional[Path | str] = None,
+    draft: bool = False,
+) -> Tuple[bool, Optional[str], str]:
+    """Creates a GitHub Pull Request via `gh pr create` and returns (ok, pr_url, message)."""
+    if not is_gh_available():
+        return False, None, "Narzędzie 'gh' CLI nie jest dostępne w PATH."
+
+    cmd = [
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        base_branch,
+        "--head",
+        branch,
+        "--title",
+        title,
+        "--body",
+        body,
+    ]
+    if draft:
+        cmd.append("--draft")
+    if repo:
+        cmd.extend(["-R", repo])
+
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd and Path(cwd).exists() else None,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = (res.stdout or "").strip()
+        url_match = re.search(r"https?://[^\s]+/pull/\d+", out)
+        pr_url = url_match.group(0) if url_match else (out.splitlines()[-1].strip() if out else None)
+        if pr_url and is_valid_pr_url(pr_url):
+            return True, pr_url, f"Utworzono Pull Request: {pr_url}"
+        return True, pr_url, out or "Utworzono Pull Request."
+    except subprocess.CalledProcessError as e:
+        err_msg = (e.stderr or e.stdout or str(e)).strip()
+        # If PR already exists, recover its URL cleanly
+        url_match = re.search(r"https?://[^\s]+/pull/\d+", err_msg)
+        if url_match and "already exists" in err_msg.lower():
+            return True, url_match.group(0), f"Pull Request już istnieje: {url_match.group(0)}"
+        return False, None, f"Nie udało się utworzyć Pull Requesta w GitHub: {err_msg}"
 
 
 def is_gh_available() -> bool:

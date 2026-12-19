@@ -283,6 +283,8 @@ def test_github_tracker_ensure_multiproject_prompt_and_sync(
             "bug-gomud-6",
             "done",
             str(fix_log),
+            "--pr",
+            "https://github.com/k1c14k/gomud/pull/6",
             "--sync-tracker",
             "--json",
             "--dir",
@@ -291,14 +293,17 @@ def test_github_tracker_ensure_multiproject_prompt_and_sync(
     )
     assert res_done.exit_code == 0, res_done.output
     done_data = json.loads(res_done.output)
+    assert done_data["pr_url"] == "https://github.com/k1c14k/gomud/pull/6"
     assert done_data["tracker_sync"]["synced"] is True
     assert done_data["tracker_sync"]["tracker_state"] == "closed"
     mock_update.assert_called_once_with(key="#6", target_state="closed", repo="k1c14k/gomud")
     mock_comment.assert_called_once()
     assert "fix_log.md" in mock_comment.call_args.kwargs["text"]
+    assert "https://github.com/k1c14k/gomud/pull/6" in mock_comment.call_args.kwargs["text"]
 
     assert len(done_data["created_items"]) == 1
     assert done_data["created_items"][0]["slug"] == "review-bug-gomud-6"
+    assert done_data["created_items"][0]["pr_url"] == "https://github.com/k1c14k/gomud/pull/6"
 
 
 @patch("twerk.flow_sync.fetch_github_sub_issues", return_value=[])
@@ -342,7 +347,20 @@ def test_github_flow_sync_milestone_and_status_propagation(
 
     # Complete bug-gomud-6 -> spawns review-bug-gomud-6 -> gomud-6 stays in_progress
     runner.invoke(app, ["item", "transition", "bug-gomud-6", "in_progress", "--dir", str(twerk_dir)])
-    runner.invoke(app, ["item", "transition", "bug-gomud-6", "done", "--dir", str(twerk_dir)])
+    res_fix_done = runner.invoke(
+        app,
+        [
+            "item",
+            "transition",
+            "bug-gomud-6",
+            "done",
+            "--pr",
+            "https://github.com/k1c14k/gomud/pull/6",
+            "--dir",
+            str(twerk_dir),
+        ],
+    )
+    assert res_fix_done.exit_code == 0, res_fix_done.output
     f6_after_fix = storage.load_flow_instance("gomud-6")
     assert f6_after_fix is not None and f6_after_fix.logical_status == "in_progress"
     assert any(t.slug == "review-bug-gomud-6" and t.type == "GoMudReviewTask" for t in f6_after_fix.tasks)

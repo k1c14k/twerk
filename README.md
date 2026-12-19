@@ -8,10 +8,14 @@ CLI tool for tracking work items, strict Kanban state machines, and hierarchical
   - Terminal `done` state: use `twerk item iterate <slug>` for subsequent iterations rather than reopening completed tasks.
   - Hierarchical Flows (`KGDFlow`, `KGDStoryFlow`) aggregating tasks and subflows with declarative `logicalStatus` rules.
 - **UI & Automation Ready JSON API**:
+  - Single-pass `twerk snapshot [--project X] --json` returning `projects`, `trackers`, full `flows`, full `items` (with `project`, `artifacts_detail`, `next_actions`, `flow_ids`), and `workspaces` in one process call.
+  - Full listing options: `twerk flow list --full [--project X] --json` and `twerk item list --full [--project X] --json`.
+  - Explicit `project` field on every `WorkItem` (auto-inherited from tracker/flow/project config) + deterministic `--project` filtering.
   - Idempotent `twerk item ensure --key ... --json` (returns latest iteration or creates a new item).
   - `twerk item list --with-artifacts --with-actions --json` with absolute artifact paths and inferred `kind`.
   - Declarative `next_actions` computed from Kanban state + `flowdef.yaml` task rules, executable via `twerk item act <slug> <action_id>`.
-- **Opt-in Tracker Synchronization (via CLI)**:
+- **Tracker Synchronization (via CLI)**:
+  - One-command full resync: `twerk flow sync --all [--project X] --json` refreshes all registered root flows from YouTrack/GitHub and reports `added`, `updated`, and `status_changed`.
   - `twerk item transition ... --sync-tracker` and `twerk item act ... --sync-tracker` map Kanban states to YouTrack (`youtrack` CLI) or GitHub Issues (`gh` CLI) states (per `flowdef.yaml` / `trackers.yaml`) and post summary comments.
 - **Flow-Driven Prompts & Optional Isolated Git Worktrees**:
   - Multi-project config (`./twerked/projects.yaml`).
@@ -43,7 +47,9 @@ twerk item list --with-artifacts --with-actions --json
 
 # Transition item and optionally sync to YouTrack:
 twerk item transition bug-kgd-180 in_progress /path/to/confirmation_log.md --sync-tracker
-twerk item transition bug-kgd-180 done /path/to/fix_log.md --sync-tracker
+# Create PR from worktree branch and transition to done (PR guard enforced for tasks with `pr` in flowdef):
+twerk work pr bug-kgd-180 --json
+twerk item transition bug-kgd-180 done /path/to/fix_log.md --pr https://github.com/owner/repo/pull/42 --sync-tracker
 
 # Execute declarative flow action (e.g. accept/reject/notabug/iterate):
 twerk item act tc-fx-fifo-01-kgd-128 reject --reason "Brak kolumny kursu"
@@ -58,10 +64,17 @@ twerk project add KGD --repo /path/to/kgd --tracker atlfin --flowdef /path/to/kg
 twerk tracker add atlfin --type youtrack --project KGD --state-map done=Fixed --state-map "in_progress=In Progress"
 twerk tracker add gomud --type github --project k1c14k/gomud
 
-# Synchronize story/issue/milestone and tasks from YouTrack or GitHub:
+# Single-pass workspace snapshot for UIs / boards:
+twerk snapshot --json
+twerk snapshot --project GOMUD --json
+
+# Synchronize story/issue/milestone or resync all registered root flows:
 twerk flow sync KGD KGD-15
 twerk flow sync GOMUD #6
 twerk flow sync GOMUD milestone:3
+twerk flow sync --all --json
+twerk flow sync --all --project GOMUD --json
+twerk flow list --full --json
 twerk flow show kgd-15
 ```
 

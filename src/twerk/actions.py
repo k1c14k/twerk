@@ -1,17 +1,29 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from twerk.flow_models import FlowTaskRef, TaskDefinition
+from twerk.flow_models import FlowCatalog, FlowInstance, FlowTaskRef, TaskDefinition
 from twerk.github import (
     DEFAULT_GITHUB_STATE_MAP,
     add_github_issue_comment,
+    create_github_pr,
+    find_github_pr_for_branch,
+    is_valid_pr_url,
     resolve_github_repo,
+    resolve_github_repo_from_git_dir,
     update_github_issue_state,
 )
-from twerk.models import NextAction, TransitionRecord, WorkItemDetail, normalize_state, utc_now_iso
+from twerk.models import (
+    NextAction,
+    ProjectConfig,
+    TransitionRecord,
+    WorkItemDetail,
+    normalize_state,
+    utc_now_iso,
+)
 from twerk.storage import Storage
 from twerk.youtrack import (
     DEFAULT_YOUTRACK_STATE_MAP,
@@ -46,28 +58,51 @@ TYPE_TO_CANONICAL_ROLE: Dict[str, str] = {
 
 
 def resolve_task_definition(
-    item: WorkItemDetail, storage: Storage
+    item: WorkItemDetail,
+    storage: Storage,
+    *,
+    catalog: Optional[FlowCatalog] = None,
+    item_flows: Optional[List[FlowInstance]] = None,
+    project: Optional[ProjectConfig] = None,
+    projects: Optional[List[ProjectConfig]] = None,
+    flows_by_item: Optional[Dict[str, List[FlowInstance]]] = None,
 ) -> Optional[TaskDefinition]:
     """Resolves the effective TaskDefinition (merging inherited props/rules/maps)."""
-    catalog = storage.load_flow_catalog()
+    if catalog is None:
+        catalog = storage.load_flow_catalog()
     if not catalog.tasks:
         return None
 
     candidate_names: List[str] = []
     # Check flow task ref first (most accurate)
-    for flow in storage.find_flows_for_item(item.slug):
+    owning_flows = (
+        item_flows
+        if item_flows is not None
+        else (
+            flows_by_item.get(item.slug, [])
+            if flows_by_item is not None
+            else storage.find_flows_for_item(item.slug)
+        )
+    )
+    for flow in owning_flows:
         for tref in flow.tasks:
             if tref.slug == item.slug and tref.type:
                 candidate_names.append(tref.type)
 
     # Check project-scoped flow definitions before global ROLE_TO_TASK_DEF fallback
     if item.type:
-        project = storage.find_project_for_item(item)
-        if project:
+        resolved_project = (
+            project
+            if project is not None
+            else storage.find_project_for_item(
+                item, projects=projects, flows_by_item=flows_by_item
+            )
+        )
+        if resolved_project:
             type_lower = item.type.strip().lower()
             canonical_role = TYPE_TO_CANONICAL_ROLE.get(type_lower, item.type.strip())
             for fdef in catalog.flows.values():
-                if fdef.project and fdef.project.lower() == project.name.lower() and fdef.tasks:
+                if fdef.project and fdef.project.lower() == resolved_project.name.lower() and fdef.tasks:
                     for role_key, tdef_name in fdef.tasks.items():
                         if role_key.lower() in (type_lower, canonical_role.lower()):
                             candidate_names.append(tdef_name)
@@ -135,11 +170,235 @@ def resolve_task_definition(
     )
 
 
-def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAction]:
+def task_requires_pr(task_def: Optional[TaskDefinition]) -> bool:
+    """Returns True if the TaskDefinition requires a Pull Request before transitioning to done."""
+    if not task_def:
+        return False
+    done_rule = task_def.rules.get("done", "")
+    if re.search(r"\bpr\b", done_rule, re.IGNORECASE):
+        return True
+    for prop_name, prop_type in task_def.props.items():
+        if prop_name.lower() == "pr" or "pullrequest" in str(prop_type).lower():
+            return True
+    return False
+
+
+def _resolve_repo_for_pr(item: WorkItemDetail, storage: Storage) -> Optional[str]:
+    tracker_cfg = storage.get_tracker(item.tracker) if item.tracker else None
+    if tracker_cfg and tracker_cfg.type == "github":
+        repo = resolve_github_repo(
+            project=tracker_cfg.project,
+            url=tracker_cfg.url,
+            key=item.key,
+        )
+        if repo:
+            return repo
+
+    ws = storage.get_workspace(item.slug)
+    if ws and ws.repo_path:
+        repo = resolve_github_repo_from_git_dir(ws.repo_path)
+        if repo:
+            return repo
+
+    project = storage.find_project_for_item(item)
+    if project and project.repo_path:
+        repo = resolve_github_repo_from_git_dir(project.repo_path)
+        if repo:
+            return repo
+
+    return None
+
+
+def resolve_or_create_pr(
+    item: WorkItemDetail,
+    storage: Storage,
+    *,
+    pr_url: Optional[str] = None,
+    create_pr: bool = False,
+    draft: bool = False,
+    title: Optional[str] = None,
+    body: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves an existing PR URL (explicit, stored, or auto-detected via gh) or optionally creates one."""
+    if pr_url:
+        cleaned = pr_url.strip()
+        if not is_valid_pr_url(cleaned):
+            raise ValueError(
+                f"Nieprawidłowy adres URL Pull Requesta: '{cleaned}'. "
+                "Oczekiwano pełnego adresu URL (np. https://github.com/owner/repo/pull/123)."
+            )
+        return cleaned
+
+    if item.pr_url and is_valid_pr_url(item.pr_url):
+        return item.pr_url
+
+    ws = storage.get_workspace(item.slug)
+    gh_repo = _resolve_repo_for_pr(item, storage)
+
+    if ws and ws.branch:
+        wt_cwd = Path(ws.worktree_path) if ws.worktree_path and Path(ws.worktree_path).exists() else None
+        found = find_github_pr_for_branch(ws.branch, repo=gh_repo, cwd=wt_cwd)
+        if found and found.get("url"):
+            return str(found["url"])
+
+    if not create_pr:
+        return None
+
+    if not ws or not ws.worktree_path or not Path(ws.worktree_path).exists():
+        raise ValueError(
+            f"Nie można automatycznie utworzyć PR dla '{item.slug}': brak aktywnego worktree. "
+            f"Utwórz worktree przez 'twerk work prepare {item.slug}' albo utwórz PR ręcznie i podaj '--pr <URL>'."
+        )
+
+    wt_path = Path(ws.worktree_path)
+    # Ensure branch has at least one commit ahead of base_branch
+    rev_check = subprocess.run(
+        ["git", "-C", str(wt_path), "rev-list", "--count", f"{ws.base_branch}..HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        try:
+            commits_ahead = int(rev_check.stdout.strip() or "0")
+        except ValueError:
+            commits_ahead = 0
+        if commits_ahead == 0:
+            raise ValueError(
+                f"Gałąź '{ws.branch}' nie ma żadnych nowych commitów względem '{ws.base_branch}'. "
+                "Zacommituj zmiany przed utworzeniem Pull Requesta."
+            )
+
+    push_res = subprocess.run(
+        ["git", "-C", str(wt_path), "push", "-u", "origin", ws.branch],
+        capture_output=True,
+        text=True,
+    )
+    if push_res.returncode != 0:
+        err = (push_res.stderr or push_res.stdout or "").strip()
+        raise RuntimeError(
+            f"Nie udało się wypchnąć gałęzi '{ws.branch}' na origin: {err}"
+        )
+
+    pr_title = (title or "").strip() or (
+        f"{item.key}: {item.title}" if item.key and not item.title.startswith(item.key) else item.title
+    )
+    if body:
+        pr_body = body
+    else:
+        tracker_cfg = storage.get_tracker(item.tracker) if item.tracker else None
+        is_gh = bool(tracker_cfg and tracker_cfg.type == "github")
+        body_lines = [f"## Zadanie `twerk`: `{item.slug}`", ""]
+        if item.key:
+            if is_gh and item.key.lstrip("#").isdigit():
+                body_lines.append(f"Closes #{item.key.lstrip('#')}")
+            else:
+                body_lines.append(f"Ref: {item.key}")
+            body_lines.append("")
+        if item.artifacts:
+            body_lines.append("### Artefakty")
+            for art in item.artifacts:
+                body_lines.append(f"- `{art}`")
+        pr_body = "\n".join(body_lines).strip()
+
+    ok, created_url, msg = create_github_pr(
+        branch=ws.branch,
+        base_branch=ws.base_branch,
+        title=pr_title,
+        body=pr_body,
+        repo=gh_repo,
+        cwd=wt_path,
+        draft=draft,
+    )
+    if not ok or not created_url:
+        raise RuntimeError(msg)
+    return created_url
+
+
+def enforce_pr_requirement(
+    item: WorkItemDetail,
+    target_state: str,
+    storage: Storage,
+    *,
+    pr_url: Optional[str] = None,
+    create_pr: bool = False,
+    skip_pr_check: bool = False,
+) -> Optional[str]:
+    """Validates/resolves PR requirement before transitioning to 'done' according to flowdef TaskDefinition."""
+    norm_target = normalize_state(target_state)
+    if pr_url:
+        cleaned = pr_url.strip()
+        if not is_valid_pr_url(cleaned):
+            raise ValueError(
+                f"Nieprawidłowy adres URL Pull Requesta: '{cleaned}'. "
+                "Oczekiwano pełnego adresu URL (np. https://github.com/owner/repo/pull/123)."
+            )
+        if norm_target != "done":
+            return cleaned
+
+    if norm_target != "done":
+        return None
+
+    task_def = resolve_task_definition(item, storage)
+    requires_pr = task_requires_pr(task_def)
+    if not requires_pr:
+        return pr_url.strip() if pr_url else None
+
+    if skip_pr_check:
+        return pr_url.strip() if pr_url else item.pr_url
+
+    resolved_pr = resolve_or_create_pr(
+        item,
+        storage,
+        pr_url=pr_url,
+        create_pr=create_pr,
+    )
+    if resolved_pr:
+        return resolved_pr
+
+    ws = storage.get_workspace(item.slug)
+    project = storage.find_project_for_item(item)
+    base_branch = (
+        ws.base_branch
+        if ws
+        else (project.base_branch if project else "main")
+    )
+    branch_hint = ws.branch if ws else f"twerk/{item.type or 'task'}/{item.slug}"
+    tdef_name = task_def.name if task_def else (item.type or "task")
+    done_rule = task_def.rules.get("done", "") if task_def else ""
+    rule_hint = f" (reguła: {done_rule})" if done_rule else ""
+    dir_flag = f" --dir {storage.root.resolve()}"
+
+    raise ValueError(
+        f"Zadanie '{item.slug}' ({tdef_name}) wymaga otwartego Pull Requesta przed przejściem do 'done'{rule_hint}. "
+        f"Wypchnij gałąź '{branch_hint}' i utwórz PR do '{base_branch}' poleceniem "
+        f"'twerk work pr {item.slug}{dir_flag}' (lub 'gh pr create --base {base_branch} --head {branch_hint}'), "
+        f"a następnie podaj '--pr <URL>' albo użyj flagi '--create-pr'. "
+        f"Aby wyjątkowo pominąć weryfikację PR, użyj '--skip-pr-check'."
+    )
+
+
+def compute_next_actions(
+    item: WorkItemDetail,
+    storage: Storage,
+    *,
+    catalog: Optional[FlowCatalog] = None,
+    item_flows: Optional[List[FlowInstance]] = None,
+    project: Optional[ProjectConfig] = None,
+    projects: Optional[List[ProjectConfig]] = None,
+    flows_by_item: Optional[Dict[str, List[FlowInstance]]] = None,
+) -> List[NextAction]:
     """Computes declarative next actions strictly from Kanban state + flowdef TaskDefinition."""
     state = normalize_state(item.state)
     slug = item.slug
-    task_def = resolve_task_definition(item, storage)
+    task_def = resolve_task_definition(
+        item,
+        storage,
+        catalog=catalog,
+        item_flows=item_flows,
+        project=project,
+        projects=projects,
+        flows_by_item=flows_by_item,
+    )
     dir_flag = f" --dir {storage.root.resolve()}"
 
     rules = task_def.rules if task_def else {}
@@ -185,13 +444,16 @@ def compute_next_actions(item: WorkItemDetail, storage: Storage) -> List[NextAct
             done_rule = rules.get("done", "")
             rev_match = re.search(r"(\w*ReviewTask)", done_rule, re.IGNORECASE)
             creates = rev_match.group(1) if rev_match else None
+            needs_pr = task_requires_pr(task_def)
+            pr_flag = " --pr '<URL_PR>'" if (needs_pr and not item.pr_url) else ""
             actions.append(
                 NextAction(
                     id="complete",
-                    label="Zakończ",
-                    command=f"twerk item transition {slug} done{dir_flag}",
+                    label="Zakończ" + (" (wymaga PR)" if needs_pr and not item.pr_url else ""),
+                    command=f"twerk item transition {slug} done{pr_flag}{dir_flag}",
                     target_state="done",
                     artifact_required=artifact_req,
+                    pr_required=needs_pr,
                     creates_item=creates,
                 )
             )
@@ -345,6 +607,8 @@ def sync_transition_to_tracker(
             comment_parts.append(f"Powód: {reason}")
         if notes:
             comment_parts.append(f"Notatka: {notes}")
+        if item.pr_url:
+            comment_parts.append(f"Pull Request: {item.pr_url}")
         if artifact_name:
             comment_parts.append(f"Artefakt twerk: `{artifact_name}` (slug: `{item.slug}`)")
 
@@ -418,21 +682,28 @@ def apply_done_rules(item: WorkItemDetail, storage: Storage) -> List[WorkItemDet
                 f"Code Review dla zakończonego zadania `{item.slug}` ({item.title}).",
             ]
             ws = storage.get_workspace(item.slug)
+            if item.pr_url:
+                desc_lines.append(f"- Pull Request: {item.pr_url}")
             if ws:
                 desc_lines.append(f"- Gałąź: `{ws.branch}` (baza: `{ws.base_branch}`)")
                 desc_lines.append(f"- Worktree: `{ws.worktree_path}`")
             if item.artifacts:
                 desc_lines.append(f"- Artefakty źródłowe: {', '.join(item.artifacts)}")
 
+            resolved_project = item.project or storage.resolve_project_name(
+                tracker=item.tracker, key=item.key, slug=item.slug
+            )
             review_item = WorkItemDetail(
                 slug=review_slug,
                 title=f"Code Review: {item.title}",
+                project=resolved_project,
                 tracker=item.tracker,
                 key=item.key,
                 type="review",
                 state="to_do",
                 iteration=item.iteration,
                 parent_slug=item.slug,
+                pr_url=item.pr_url,
                 description="\n".join(desc_lines),
                 created_at=now,
                 updated_at=now,
@@ -478,6 +749,9 @@ def execute_item_action(
     notes: Optional[str] = None,
     sync_tracker: bool = False,
     comment: Optional[str] = None,
+    pr_url: Optional[str] = None,
+    create_pr: bool = False,
+    skip_pr_check: bool = False,
 ) -> Dict[str, Any]:
     """Executes a declarative action from compute_next_actions in accordance with Kanban + Flow rules."""
     item = storage.load_item(slug)
@@ -509,9 +783,13 @@ def execute_item_action(
     if action.id == "reject" and action.creates_item == "BugTask":
         # TestTask rejection -> create BugTask & block TestTask by it
         bug_title = reason or f"Błąd wykryty podczas testu {item.slug}"
+        resolved_project = item.project or storage.resolve_project_name(
+            tracker=item.tracker, key=item.key, slug=item.slug
+        )
         bug_item, _ = storage.ensure_item(
             type_="bug",
             title=bug_title,
+            project=resolved_project,
             tracker=item.tracker,
             state="to_do",
         )
@@ -582,6 +860,14 @@ def execute_item_action(
         target = action.target_state
         if not target:
             raise ValueError(f"Akcja '{action_id}' nie definiuje stanu docelowego.")
+        resolved_pr = enforce_pr_requirement(
+            item=item,
+            target_state=target,
+            storage=storage,
+            pr_url=pr_url,
+            create_pr=create_pr,
+            skip_pr_check=skip_pr_check,
+        )
         updated_item = storage.transition_item(
             slug=slug,
             to_state=target,
@@ -589,6 +875,7 @@ def execute_item_action(
             reason=reason,
             blocked_by=blocked_by,
             notes=notes or (f"Action: {action.id}" if action.id == "accept" else None),
+            pr_url=resolved_pr,
         )
         if updated_item.state == "done":
             created_items.extend(apply_done_rules(updated_item, storage))
